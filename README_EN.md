@@ -203,16 +203,16 @@ text found inside the figure, and a link to the table data:
   column boundaries align.
 - Preserve equal values in distinct spatial rows and record candidate-selection
   reasons in debug output.
-- Keep the reading-order algorithm unchanged and upgrade the PDF engine to the
-  official PyMuPDF 2.1 release through `pymupdf-lite==2.1`, its core distribution
+- Keep the reading-order algorithm unchanged and use the
+  official PyMuPDF 2.2 release through `pymupdf-lite==2.2`, its core distribution
   without the layout model. Compatibility with 1.x is no longer maintained.
 
-Regression tests also cover the fixed PyMuPDF source commit
-[`28b271b`](https://github.com/pymupdf/PyMuPDF/commit/28b271bbfb42d13a084346d255d3b8b2e3b96544).
-That source environment contains upstream coordinate fixes not yet included in
-the published 2.1 release, so their table results can differ. A stable release
-containing those fixes will be validated and adopted in a separate update;
-this project does not bundle patches to PyMuPDF.
+The official 2.2 release includes the coordinate fixes for `chars_in_rect()`
+and `row_has_bold()`, plus fixes for line breaks and hyphens in table Markdown
+export. Their runtime behavior has been verified; this project does not bundle
+patches to PyMuPDF. The upgrade may change table boundaries, headers, and text
+ownership. Regenerate and review existing conversions; these fixes do not
+guarantee that every table-detection issue is resolved.
 
 ## Installation
 
@@ -224,7 +224,7 @@ this project does not bundle patches to PyMuPDF.
 
 | Component | Validated version | Purpose |
 |---|---:|---|
-| PyMuPDF (`pymupdf-lite`) | 2.1 | PDF text, images, drawings, tables, and rendering |
+| PyMuPDF (`pymupdf-lite`) | 2.2 | PDF text, images, drawings, tables, and rendering |
 | NumPy | 2.5.1 | Masks and geometry arrays |
 | OpenCV headless | 5.0.0.93 | Morphology and connected components |
 | Pillow | 12.3.0 | Image output and debug overlays |

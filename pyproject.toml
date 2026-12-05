@@ -22,7 +22,7 @@ classifiers = [
   "Topic :: Text Processing :: Markup",
 ]
 dependencies = [
-  "pymupdf-lite==2.1",
+  "pymupdf-lite==2.2",
   "numpy>=1.24,<3",
   "opencv-python-headless>=4.8,<6",
   "Pillow>=10,<13",

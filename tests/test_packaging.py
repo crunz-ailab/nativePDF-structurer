@@ -74,7 +74,7 @@ class PackagingMetadataTests(unittest.TestCase):
         pyproject = tomllib.loads(
             (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
         )
-        engine = "pymupdf-lite==2.1"
+        engine = "pymupdf-lite==2.2"
         self.assertIn(engine, pyproject["project"]["dependencies"])
         for filename in ("requirements.txt", "environment.yml"):
             self.assertIn(engine, (PROJECT_DIR / filename).read_text(encoding="utf-8"))
