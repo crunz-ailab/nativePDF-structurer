@@ -36,6 +36,7 @@ import fitz
 from .claims import create_claim_manifest
 from .geometry import as_fitz_rect, rect_area, rect_center, union_rects
 from .inventory import PageInventory
+from .rule_geometry import drawing_item_axis_segments
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,200 @@ def table_cell_boundary_positions(
     return sorted(set(x_positions)), sorted(set(y_positions))
 
 
+def _deduplicate_boundary_positions(
+    positions: Sequence[float],
+    tolerance: float,
+) -> list[float]:
+    groups: list[list[float]] = []
+    for position in sorted(float(value) for value in positions):
+        if groups and position - statistics.median(groups[-1]) <= tolerance:
+            groups[-1].append(position)
+        else:
+            groups.append([position])
+    return [statistics.median(group) for group in groups]
+
+
+def _merged_interval_coverage(
+    intervals: Sequence[tuple[float, float]],
+    lo: float,
+    hi: float,
+    gap_tolerance: float,
+) -> float:
+    span = hi - lo
+    if span <= 0.0 or not intervals:
+        return 0.0
+    clipped = sorted(
+        (max(lo, start), min(hi, end))
+        for start, end in intervals
+        if min(hi, end) > max(lo, start)
+    )
+    if not clipped:
+        return 0.0
+    covered = 0.0
+    cur_start, cur_end = clipped[0]
+    for start, end in clipped[1:]:
+        if start <= cur_end + gap_tolerance:
+            if end > cur_end:
+                cur_end = end
+        else:
+            covered += cur_end - cur_start
+            cur_start, cur_end = start, end
+    covered += cur_end - cur_start
+    return min(1.0, covered / span)
+
+
+def _rects_touch_closed(
+    first: fitz.Rect,
+    second: fitz.Rect,
+    *,
+    tolerance: float = 0.0,
+) -> bool:
+    """Return whether two normalized rectangles touch, including zero-width/height lines."""
+
+    return not (
+        first.x1 < second.x0 - tolerance
+        or first.x0 > second.x1 + tolerance
+        or first.y1 < second.y0 - tolerance
+        or first.y0 > second.y1 + tolerance
+    )
+
+
+def evaluate_table_grid_evidence(
+    claimed_element_ids: Iterable[str],
+    table: object,
+    table_bbox: fitz.Rect,
+    page_inventory: PageInventory,
+    *,
+    tolerance: float = 3.0,
+    gap_tolerance: float = 1.0,
+    maximum_rule_thickness_points: float = 3.0,
+) -> dict:
+    """Measure axis-aligned grid boundary coverage across claimed drawings.
+
+    统计候选表格声称drawing中的轴向网格线段对行列边界的真实覆盖度，
+    避免整张网格合并在单个多线段drawing中，或由独立零宽/零高横竖线组成时
+    被误判为无网格结构。
+    """
+
+    table_bbox = fitz.Rect(table_bbox).normalize()
+    raw_x_boundaries, raw_y_boundaries = table_cell_boundary_positions(table)
+    x_boundaries = _deduplicate_boundary_positions(raw_x_boundaries, tolerance)
+    y_boundaries = _deduplicate_boundary_positions(raw_y_boundaries, tolerance)
+    grid_x0, grid_x1 = (
+        (x_boundaries[0], x_boundaries[-1])
+        if len(x_boundaries) >= 2 and x_boundaries[-1] > x_boundaries[0]
+        else (table_bbox.x0, table_bbox.x1)
+    )
+    grid_y0, grid_y1 = (
+        (y_boundaries[0], y_boundaries[-1])
+        if len(y_boundaries) >= 2 and y_boundaries[-1] > y_boundaries[0]
+        else (table_bbox.y0, table_bbox.y1)
+    )
+
+    h_intervals: dict[float, list[tuple[float, float]]] = {
+        position: [] for position in y_boundaries
+    }
+    v_intervals: dict[float, list[tuple[float, float]]] = {
+        position: [] for position in x_boundaries
+    }
+
+    for element_id in claimed_element_ids:
+        if (
+            element_id not in page_inventory.entries
+            or page_inventory.entry(element_id)["kind"] != "drawing"
+        ):
+            continue
+        drawing = page_inventory.payload_of(element_id)
+        drawing_rect = fitz.Rect(drawing["rect"]).normalize()
+        if not _rects_touch_closed(
+            drawing_rect,
+            table_bbox,
+            tolerance=tolerance,
+        ):
+            continue
+        for item in drawing.get("items") or []:
+            for seg in drawing_item_axis_segments(
+                item,
+                element_id,
+                maximum_rule_thickness_points=maximum_rule_thickness_points,
+            ):
+                seg_rect = seg["rect"]
+                if seg["orientation"] == "h":
+                    for y_pos in y_boundaries:
+                        if abs(seg["position"] - y_pos) <= tolerance:
+                            h_intervals[y_pos].append(
+                                (seg_rect.x0, seg_rect.x1)
+                            )
+                            break
+                else:
+                    for x_pos in x_boundaries:
+                        if abs(seg["position"] - x_pos) <= tolerance:
+                            v_intervals[x_pos].append(
+                                (seg_rect.y0, seg_rect.y1)
+                            )
+                            break
+
+    h_coverages = [
+        _merged_interval_coverage(
+            h_intervals[y_pos],
+            grid_x0,
+            grid_x1,
+            gap_tolerance,
+        )
+        for y_pos in y_boundaries
+    ]
+    v_coverages = [
+        _merged_interval_coverage(
+            v_intervals[x_pos],
+            grid_y0,
+            grid_y1,
+            gap_tolerance,
+        )
+        for x_pos in x_boundaries
+    ]
+    spanning_h_count = sum(1 for cov in h_coverages if cov >= 0.75)
+    spanning_v_count = sum(1 for cov in v_coverages if cov >= 0.75)
+    h_boundary_count = len(y_boundaries)
+    v_boundary_count = len(x_boundaries)
+    h_boundary_coverage_ratio = (
+        spanning_h_count / h_boundary_count if h_boundary_count > 0 else 0.0
+    )
+    v_boundary_coverage_ratio = (
+        spanning_v_count / v_boundary_count if v_boundary_count > 0 else 0.0
+    )
+    has_explicit_grid_structure = (
+        (
+            spanning_h_count >= 3
+            and h_boundary_coverage_ratio >= 0.50
+            and spanning_v_count >= 2
+            and v_boundary_coverage_ratio >= 0.50
+        )
+        or (
+            spanning_h_count >= 2
+            and h_boundary_coverage_ratio >= 0.60
+            and spanning_v_count >= 3
+            and v_boundary_coverage_ratio >= 0.60
+        )
+        or (
+            spanning_h_count >= 3
+            and h_boundary_coverage_ratio >= 0.60
+        )
+    )
+    return {
+        "horizontal_boundary_count": h_boundary_count,
+        "vertical_boundary_count": v_boundary_count,
+        "spanning_horizontal_boundary_count": spanning_h_count,
+        "spanning_vertical_boundary_count": spanning_v_count,
+        "horizontal_boundary_coverage_ratio": round(
+            h_boundary_coverage_ratio, 6
+        ),
+        "vertical_boundary_coverage_ratio": round(
+            v_boundary_coverage_ratio, 6
+        ),
+        "has_explicit_grid_structure": has_explicit_grid_structure,
+    }
+
+
 def drawing_is_table_container_structure(
     drawing: dict,
     table: object,
@@ -210,42 +405,107 @@ def drawing_is_table_container_structure(
         return aligned and projected > 0.0
 
     items = drawing.get("items", [])
-    if (
-        drawing.get("fill") is None
-        or not items
-        or not x_boundaries
-        or not y_boundaries
-        or any(item[0] != "re" for item in items)
-    ):
+    if not items or not x_boundaries or not y_boundaries:
         return False
 
+    if drawing.get("fill") is not None and all(
+        item[0] == "re" for item in items
+    ):
+        for item in items:
+            item_rect = fitz.Rect(item[1]).normalize()
+            if not (
+                near(item_rect.x0, x_boundaries)
+                and near(item_rect.x1, x_boundaries)
+                and near(item_rect.y0, y_boundaries)
+                and near(item_rect.y1, y_boundaries)
+            ):
+                return False
+        return True
+
+    # Support multi-segment stroked/composite table grid drawings whose items
+    # are all axis-aligned segments matching cell boundaries and spanning
+    # multiple full table rows or columns.
+    dedup_x = _deduplicate_boundary_positions(x_boundaries, tolerance)
+    dedup_y = _deduplicate_boundary_positions(y_boundaries, tolerance)
+    grid_x0, grid_x1 = (
+        (dedup_x[0], dedup_x[-1])
+        if len(dedup_x) >= 2 and dedup_x[-1] > dedup_x[0]
+        else (table_bbox.x0, table_bbox.x1)
+    )
+    grid_y0, grid_y1 = (
+        (dedup_y[0], dedup_y[-1])
+        if len(dedup_y) >= 2 and dedup_y[-1] > dedup_y[0]
+        else (table_bbox.y0, table_bbox.y1)
+    )
+    h_intervals: dict[float, list[tuple[float, float]]] = {
+        pos: [] for pos in dedup_y
+    }
+    v_intervals: dict[float, list[tuple[float, float]]] = {
+        pos: [] for pos in dedup_x
+    }
+    segment_count = 0
     for item in items:
-        item_rect = fitz.Rect(item[1]).normalize()
-        if not (
-            near(item_rect.x0, x_boundaries)
-            and near(item_rect.x1, x_boundaries)
-            and near(item_rect.y0, y_boundaries)
-            and near(item_rect.y1, y_boundaries)
-        ):
+        item_segs = drawing_item_axis_segments(
+            item,
+            "grid",
+            maximum_rule_thickness_points=tolerance,
+        )
+        if not item_segs:
             return False
-    return True
+        for seg in item_segs:
+            seg_rect = seg["rect"]
+            matched = False
+            if seg["orientation"] == "h":
+                for y_pos in dedup_y:
+                    if abs(seg["position"] - y_pos) <= tolerance:
+                        h_intervals[y_pos].append((seg_rect.x0, seg_rect.x1))
+                        matched = True
+                        break
+            else:
+                for x_pos in dedup_x:
+                    if abs(seg["position"] - x_pos) <= tolerance:
+                        v_intervals[x_pos].append((seg_rect.y0, seg_rect.y1))
+                        matched = True
+                        break
+            if not matched:
+                return False
+            segment_count += 1
+
+    if segment_count == 0:
+        return False
+    spanning_h = sum(
+        1
+        for y_pos in dedup_y
+        if _merged_interval_coverage(
+            h_intervals[y_pos], grid_x0, grid_x1, tolerance
+        )
+        >= 0.75
+    )
+    spanning_v = sum(
+        1
+        for x_pos in dedup_x
+        if _merged_interval_coverage(
+            v_intervals[x_pos], grid_y0, grid_y1, tolerance
+        )
+        >= 0.75
+    )
+    return spanning_h >= 2 or spanning_v >= 2
 
 
-def configure_table_container_claim(
-    claim: dict,
-    candidate: dict,
+def partition_table_container_drawings(
+    claimed_element_ids: Iterable[str],
+    table: object,
+    table_bbox: fitz.Rect,
     page_inventory: PageInventory,
     page_rect: fitz.Rect,
     *,
     dependencies: TableStructureDependencies,
-) -> dict:
-    """Configure table container ownership and return its structure audit."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Split claimed drawing IDs into table skeleton and internal visual IDs."""
 
-    table = candidate["table"]
-    table_bbox = fitz.Rect(candidate["bbox"]).normalize()
     original_claimed_ids = [
         element_id
-        for element_id in claim.get("claimed_element_ids", [])
+        for element_id in claimed_element_ids
         if element_id in page_inventory.entries
         and page_inventory.entry(element_id)["kind"] == "drawing"
     ]
@@ -263,6 +523,100 @@ def configure_table_container_claim(
             skeleton_ids.append(element_id)
         else:
             internal_visual_ids.append(element_id)
+    return original_claimed_ids, skeleton_ids, internal_visual_ids
+
+
+def classify_table_visual_dominance(
+    table_structure_audit: dict,
+    table_visual_metadata: dict,
+    skeleton_drawing_count: int,
+    *,
+    grid_evidence: dict | None = None,
+) -> tuple[bool, dict]:
+    """Reject sparse non-table candidates dominated by CAD vectors or images."""
+
+    raw_row_count = int(table_structure_audit.get("raw_row_count", 0))
+    raw_column_count = int(table_structure_audit.get("raw_column_count", 0))
+    nonempty_cell_count = int(
+        table_structure_audit.get("nonempty_cell_count", 0)
+    )
+    multi_value_row_count = int(
+        table_structure_audit.get("multi_value_row_count", 0)
+    )
+    grid_cell_count = max(1, raw_row_count * raw_column_count)
+    text_fill_ratio = nonempty_cell_count / grid_cell_count
+    image_block_count = int(table_visual_metadata.get("image_block_count", 0))
+    non_rule_drawing_count = int(
+        table_visual_metadata.get("non_rule_drawing_count", 0)
+    )
+    has_explicit_grid_structure = bool(
+        (grid_evidence or {}).get("has_explicit_grid_structure", False)
+    )
+
+    updated_audit = {
+        **table_structure_audit,
+        "skeleton_drawing_count": skeleton_drawing_count,
+        "non_rule_drawing_count": non_rule_drawing_count,
+        "text_fill_ratio": round(text_fill_ratio, 6),
+        "has_explicit_grid_structure": has_explicit_grid_structure,
+    }
+    if grid_evidence is not None:
+        updated_audit["grid_evidence"] = dict(grid_evidence)
+    if not table_structure_audit.get("structurally_valid", False):
+        return False, updated_audit
+    if has_explicit_grid_structure:
+        return True, updated_audit
+
+    rejection_reason: str | None = None
+    if (
+        raw_column_count >= 2
+        and skeleton_drawing_count <= 1
+        and multi_value_row_count <= 1
+        and text_fill_ratio <= 0.25
+        and non_rule_drawing_count >= 12
+        and non_rule_drawing_count >= nonempty_cell_count * 4
+    ):
+        rejection_reason = "sparse_vector_dominated_non_table"
+    elif (
+        raw_column_count >= 2
+        and skeleton_drawing_count == 0
+        and multi_value_row_count <= 1
+        and text_fill_ratio <= 0.55
+        and image_block_count >= 2
+        and non_rule_drawing_count >= 8
+    ):
+        rejection_reason = "image_vector_dominated_non_table"
+
+    if rejection_reason is not None:
+        updated_audit["structurally_valid"] = False
+        updated_audit["rejection_reason"] = rejection_reason
+        return False, updated_audit
+
+    return True, updated_audit
+
+
+def configure_table_container_claim(
+    claim: dict,
+    candidate: dict,
+    page_inventory: PageInventory,
+    page_rect: fitz.Rect,
+    *,
+    dependencies: TableStructureDependencies,
+) -> dict:
+    """Configure table container ownership and return its structure audit."""
+
+    table = candidate["table"]
+    table_bbox = fitz.Rect(candidate["bbox"]).normalize()
+    original_claimed_ids, skeleton_ids, internal_visual_ids = (
+        partition_table_container_drawings(
+            claimed_element_ids=claim.get("claimed_element_ids", []),
+            table=table,
+            table_bbox=table_bbox,
+            page_inventory=page_inventory,
+            page_rect=page_rect,
+            dependencies=dependencies,
+        )
+    )
 
     logically_tabular = bool(skeleton_ids) or (
         candidate.get("raw_row_count", 0) >= 2
@@ -441,6 +795,7 @@ def table_contains_complex_visual_content(
     math_font_hints: Iterable[str],
     image_overlap_threshold: float = 0.10,
     math_text_overlap_threshold: float = 0.50,
+    page_inventory: PageInventory | None = None,
 ) -> tuple[bool, dict]:
     """Return whether a table contains visual content requiring a rendered image."""
 
@@ -459,7 +814,19 @@ def table_contains_complex_visual_content(
             image_block_count += 1
 
     non_rule_drawing_count = 0
-    for drawing in drawings:
+    if page_inventory is not None and drawings:
+        allowed_drawings = {id(drawing) for drawing in drawings}
+        candidate_drawings: Sequence[dict] = [
+            page_inventory.payload_of(element_id)
+            for element_id in page_inventory.ids_touching_rect(
+                table_bbox,
+                kinds=("drawing",),
+            )
+            if id(page_inventory.payload_of(element_id)) in allowed_drawings
+        ]
+    else:
+        candidate_drawings = drawings
+    for drawing in candidate_drawings:
         drawing_rect = fitz.Rect(drawing.get("rect", ())).normalize()
         intersection = drawing_rect & table_bbox
         if rect_area(intersection) <= 0:

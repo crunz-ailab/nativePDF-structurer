@@ -62,7 +62,10 @@ from .layout_geometry import (
     rule_element_ids,
     unique_rule_positions,
 )
-from .reading_order_backend import sort_lines_in_reading_order
+from .reading_order_backend import (
+    sort_lines_in_reading_order,
+    sort_visual_region_text_lines,
+)
 from .rule_bands import detect_rule_line_framework_bbox
 from .visual_assets import (
     MAX_HORIZONTAL_LINE_SLOPE_RATIO,
@@ -127,12 +130,34 @@ def apply_stage_e_f_to_visual_outputs(
     for record in visual_records:
         claim_id = record.get("claim_id")
         candidate = candidate_by_id.get(claim_id)
-        if candidate is None:
-            continue
-        owned_feature_bbox_values = candidate.get(
-            "owned_feature_bbox"
+        owned_feature_bbox_values = (
+            candidate.get("owned_feature_bbox")
+            if candidate is not None
+            else None
         )
-        if owned_feature_bbox_values is None:
+        if candidate is None or owned_feature_bbox_values is None:
+            raw_path = record.get("output_path")
+            if raw_path:
+                fallback_path = Path(raw_path)
+                if not fallback_path.is_file():
+                    fallback_bbox = fitz.Rect(
+                        record.get("render_bbox") or record["bbox"]
+                    ).normalize()
+                    if not fallback_bbox.is_empty:
+                        render_started = time.perf_counter()
+                        pixmap = page.get_pixmap(
+                            clip=fallback_bbox,
+                            dpi=VISUAL_REGION_DPI,
+                            alpha=False,
+                            annots=True,
+                        )
+                        pixmap.save(fallback_path)
+                        elapsed = time.perf_counter() - render_started
+                        rerender_seconds += elapsed
+                        rerendered_count += 1
+                        record["output_width"] = pixmap.width
+                        record["output_height"] = pixmap.height
+                        record["render_seconds"] = round(elapsed, 6)
             continue
 
         owned_feature_bbox = fitz.Rect(
@@ -178,13 +203,50 @@ def apply_stage_e_f_to_visual_outputs(
             )
             if not fitz.Rect(bbox).normalize().is_empty
         ]
-        render_content_bbox = union_rects(
-            [
-                visual_owned_content_bbox,
-                *composite_member_table_rects,
-                *composite_member_visual_rects,
-            ]
-        ) & page.rect
+        has_active_composite = bool(
+            composite_member_table_rects or composite_member_visual_rects
+        )
+        composite_structure_rect = (
+            fitz.Rect(record["composite_structure_bbox"]).normalize()
+            if has_active_composite
+            and record.get("composite_structure_bbox") is not None
+            else (
+                union_rects(
+                    [
+                        owned_feature_bbox,
+                        *composite_member_table_rects,
+                        *composite_member_visual_rects,
+                    ]
+                )
+                if has_active_composite
+                else None
+            )
+        )
+        if has_active_composite and composite_structure_rect is not None:
+            render_content_bbox = (
+                union_rects(
+                    [
+                        visual_owned_content_bbox,
+                        composite_structure_rect,
+                        *(
+                            fitz.Rect(line["bbox"])
+                            for line in assigned_text_lines
+                        ),
+                    ]
+                )
+                & page.rect
+            )
+        else:
+            render_content_bbox = (
+                union_rects(
+                    [
+                        visual_owned_content_bbox,
+                        *composite_member_table_rects,
+                        *composite_member_visual_rects,
+                    ]
+                )
+                & page.rect
+            )
         if render_content_bbox.is_empty:
             render_content_bbox = owned_feature_bbox
 
@@ -210,7 +272,7 @@ def apply_stage_e_f_to_visual_outputs(
                 text_lines=assigned_text_lines,
                 page_rect=page.rect,
                 sort_lines_in_reading_order=partial(
-                    sort_lines_in_reading_order,
+                    sort_visual_region_text_lines,
                     row_tolerance_points=TEXT_ROW_TOLERANCE_POINTS,
                 ),
             )
@@ -226,18 +288,15 @@ def apply_stage_e_f_to_visual_outputs(
             if native_text_markdown
             else image_markdown
         )
-        sort_source_bbox = fitz.Rect(owned_feature_bbox)
+        sort_source_bbox = (
+            fitz.Rect(composite_structure_rect)
+            if has_active_composite and composite_structure_rect is not None
+            else fitz.Rect(owned_feature_bbox)
+        )
         sort_bbox = (
             build_top_sort_bbox(sort_source_bbox)
-            if ordered_native_text_lines
-            else (
-                fitz.Rect(sort_source_bbox)
-                if (
-                    composite_member_table_rects
-                    or composite_member_visual_rects
-                )
-                else fitz.Rect(render_bbox)
-            )
+            if (ordered_native_text_lines or has_active_composite)
+            else fitz.Rect(render_bbox)
         )
 
         record["bbox"] = [round(value, 3) for value in render_bbox]
@@ -350,17 +409,47 @@ def apply_stage_e_to_source_outputs(
     final_text_rects: list[fitz.Rect] = []
 
     for record in source_records:
+        deferred_image_bytes = record.pop("_deferred_image_bytes", None)
         claim_id = record.get("claim_id")
         candidate = candidate_by_id.get(claim_id)
-        if candidate is None or not record.get("output_path"):
+        if not record.get("output_path"):
             continue
-        owned_values = candidate.get("owned_feature_bbox")
-        if owned_values is None:
-            continue
-        owned_survival_feature_bbox = fitz.Rect(
-            owned_values
-        ).normalize()
-        if owned_survival_feature_bbox.is_empty:
+        output_path = Path(record["output_path"])
+        owned_values = (
+            candidate.get("owned_feature_bbox")
+            if candidate is not None
+            else None
+        )
+        owned_survival_feature_bbox = (
+            fitz.Rect(owned_values).normalize()
+            if owned_values is not None
+            else fitz.Rect()
+        )
+        if candidate is None or owned_survival_feature_bbox.is_empty:
+            if not output_path.is_file():
+                if deferred_image_bytes is not None:
+                    output_path.write_bytes(deferred_image_bytes)
+                else:
+                    fallback_bbox = fitz.Rect(
+                        record.get("render_bbox")
+                        or record.get("output_bbox")
+                        or record.get("bbox")
+                    ).normalize()
+                    if not fallback_bbox.is_empty:
+                        render_started = time.perf_counter()
+                        pixmap = page.get_pixmap(
+                            clip=fallback_bbox,
+                            dpi=COMPOSITE_IMAGE_DPI,
+                            alpha=False,
+                            annots=True,
+                        )
+                        pixmap.save(output_path)
+                        elapsed = time.perf_counter() - render_started
+                        rerender_seconds += elapsed
+                        rerendered_count += 1
+                        record["output_width"] = pixmap.width
+                        record["output_height"] = pixmap.height
+                        record["processing_seconds"] = round(elapsed, 6)
             continue
 
         won_structural_element_ids = [
@@ -421,7 +510,6 @@ def apply_stage_e_to_source_outputs(
             mode == "rendered_composite"
             or bbox_changed
         )
-        output_path = Path(record["output_path"])
         if should_rerender:
             render_bbox = padded_image_clip(
                 render_content_bbox,
@@ -456,6 +544,8 @@ def apply_stage_e_to_source_outputs(
             )
         else:
             render_bbox = old_bbox
+            if not output_path.is_file() and deferred_image_bytes is not None:
+                output_path.write_bytes(deferred_image_bytes)
 
         source_sort_bbox = union_rects(
             [
@@ -469,7 +559,7 @@ def apply_stage_e_to_source_outputs(
                 text_lines=assigned_text_lines,
                 page_rect=page.rect,
                 sort_lines_in_reading_order=partial(
-                    sort_lines_in_reading_order,
+                    sort_visual_region_text_lines,
                     row_tolerance_points=TEXT_ROW_TOLERANCE_POINTS,
                 ),
             )
@@ -553,6 +643,14 @@ def annotate_inventory_labels(
         inventory.payload_of(element_id) for element_id in drawing_ids
     ]
     marker_grid = build_endpoint_marker_grid(drawing_payloads)
+    inventory.endpoint_marker_cache = (
+        drawing_payloads,
+        marker_grid,
+        {
+            id(drawing): index
+            for index, drawing in enumerate(drawing_payloads)
+        },
+    )
 
     for local_index, element_id in enumerate(drawing_ids):
         entry = inventory.entry(element_id)
@@ -708,6 +806,8 @@ def process_page_source_images(
     drawings: list[dict],
     source_images: list[dict],
     page_inventory: PageInventory,
+    *,
+    defer_write: bool = False,
 ) -> tuple[list[dict], list[dict], float, list[dict]]:
     """
     处理原 PDF 图片：
@@ -934,6 +1034,7 @@ def process_page_source_images(
         output_number += 1
         decision_started = time.perf_counter()
 
+        deferred_bytes: bytes | None = None
         if reasons:
             output_bbox = padded_image_clip(
                 union_rects(composite_rects),
@@ -943,15 +1044,19 @@ def process_page_source_images(
                 f"page_{page_number:03d}_composite_{output_number:02d}.png"
             )
             output_path = images_dir / output_name
-            pixmap = page.get_pixmap(
-                clip=output_bbox,
-                dpi=COMPOSITE_IMAGE_DPI,
-                alpha=False,
-                annots=True,
-            )
-            pixmap.save(output_path)
-            output_width = pixmap.width
-            output_height = pixmap.height
+            if defer_write:
+                output_width = 0
+                output_height = 0
+            else:
+                pixmap = page.get_pixmap(
+                    clip=output_bbox,
+                    dpi=COMPOSITE_IMAGE_DPI,
+                    alpha=False,
+                    annots=True,
+                )
+                pixmap.save(output_path)
+                output_width = pixmap.width
+                output_height = pixmap.height
             mode = "rendered_composite"
         else:
             image = group_images[0]
@@ -961,7 +1066,10 @@ def process_page_source_images(
                 f"{extension}"
             )
             output_path = images_dir / output_name
-            output_path.write_bytes(image["image_bytes"])
+            if defer_write:
+                deferred_bytes = image["image_bytes"]
+            else:
+                output_path.write_bytes(image["image_bytes"])
             output_bbox = source_rect
             output_width = image["source_width"]
             output_height = image["source_height"]
@@ -1034,6 +1142,8 @@ def process_page_source_images(
                 ),
             }
         )
+        if deferred_bytes is not None:
+            records[-1]["_deferred_image_bytes"] = deferred_bytes
 
     markdown_elements.sort(
         key=lambda item: (item["bbox"].y0, item["bbox"].x0)
@@ -1320,6 +1430,8 @@ def drawing_has_endpoint_marker(
     connector_drawing: dict,
     drawings: list[dict],
     marker_grid: dict[tuple[int, int], list[int]],
+    *,
+    allowed_drawing_identities: set[int] | None = None,
 ) -> bool:
     """判断连接对象任一端点附近是否存在紧凑矢头、端帽或连接标记。"""
     endpoints = drawing_connector_endpoints(connector_drawing)
@@ -1357,6 +1469,11 @@ def drawing_has_endpoint_marker(
                 continue
 
             neighbor_drawing = drawings[neighbor_index]
+            if (
+                allowed_drawing_identities is not None
+                and id(neighbor_drawing) not in allowed_drawing_identities
+            ):
+                continue
             if filled_bars_are_collinear_neighbors(
                 first_drawing=connector_drawing,
                 second_drawing=neighbor_drawing,
@@ -1432,6 +1549,8 @@ def process_page_visual_regions(
     page_inventory: PageInventory,
     axis_geometry_index: dict,
     excluded_drawing_element_ids: set[str] | None = None,
+    *,
+    defer_render: bool = False,
 ) -> tuple[
     list[dict],
     list[dict],
@@ -1504,10 +1623,11 @@ def process_page_visual_regions(
         page_inventory=page_inventory,
         render_dpi=VISUAL_REGION_DPI,
         sort_lines_in_reading_order=partial(
-            sort_lines_in_reading_order,
+            sort_visual_region_text_lines,
             row_tolerance_points=TEXT_ROW_TOLERANCE_POINTS,
         ),
         create_claim_manifest=create_claim_manifest,
+        defer_render=defer_render,
     )
 
     return (
@@ -1528,6 +1648,8 @@ def render_preclassified_rule_band_visuals(
     regions_dir: Path,
     page_inventory: PageInventory,
     start_region_number: int,
+    *,
+    defer_render: bool = False,
 ) -> tuple[list[dict], list[dict], list[fitz.Rect], list[fitz.Rect], float, list[dict]]:
     """渲染表格检测前已分流的双水平规则复合带。"""
     started = time.perf_counter()
@@ -1548,22 +1670,29 @@ def render_preclassified_rule_band_visuals(
             f"{offset + 1:02d}.png"
         )
         output_path = regions_dir / output_name
-        render_started = time.perf_counter()
-        pixmap = page.get_pixmap(
-            clip=render_bbox,
-            dpi=VISUAL_REGION_DPI,
-            alpha=False,
-            annots=True,
-        )
-        pixmap.save(output_path)
-        render_seconds = time.perf_counter() - render_started
+        if defer_render:
+            output_width = 0
+            output_height = 0
+            render_seconds = 0.0
+        else:
+            render_started = time.perf_counter()
+            pixmap = page.get_pixmap(
+                clip=render_bbox,
+                dpi=VISUAL_REGION_DPI,
+                alpha=False,
+                annots=True,
+            )
+            pixmap.save(output_path)
+            render_seconds = time.perf_counter() - render_started
+            output_width = pixmap.width
+            output_height = pixmap.height
 
         native_text_markdown, ordered_text_lines = (
             format_visual_region_native_text(
                 text_lines=band["text_lines"],
                 page_rect=page.rect,
                 sort_lines_in_reading_order=partial(
-                    sort_lines_in_reading_order,
+                    sort_visual_region_text_lines,
                     row_tolerance_points=TEXT_ROW_TOLERANCE_POINTS,
                 ),
             )
@@ -1661,8 +1790,8 @@ def render_preclassified_rule_band_visuals(
                     band["image_element_ids"]
                 ),
                 "output_path": str(output_path),
-                "output_width": pixmap.width,
-                "output_height": pixmap.height,
+                "output_width": output_width,
+                "output_height": output_height,
                 "render_seconds": round(render_seconds, 6),
                 "mode": "preclassified_visual_rule_band",
                 "preclassified_rule_band": True,

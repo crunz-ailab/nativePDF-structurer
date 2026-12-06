@@ -64,6 +64,12 @@ class RunConfig:
     enable_pdf_outline_heading_assignment: bool = True
     force_pure_text_table_to_markdown: bool = False
     formula_output_mode: str = "image"
+    emit_triage_manifest: bool = True
+    strip_header_footer_text: bool = True
+    include_page_number_in_title: bool = True
+    emit_page_notes: bool = True
+    reflow_paragraphs: bool = False
+    workers: int = 1
 
     def __post_init__(self) -> None:
         source = Path(self.source_pdf).expanduser()
@@ -76,6 +82,9 @@ class RunConfig:
             raise ValueError(
                 "formula_output_mode must be one of: image, latex, hybrid"
             )
+        if int(self.workers) < 1:
+            raise ValueError("workers must be at least 1")
+        object.__setattr__(self, "workers", int(self.workers))
         object.__setattr__(self, "source_pdf", source)
         object.__setattr__(self, "output_dir", output)
         if self.pages is not None:

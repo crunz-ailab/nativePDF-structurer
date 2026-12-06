@@ -87,10 +87,24 @@ def write_table_csv(
         )
 
 
+def _row_looks_like_data_only(row: list[str]) -> bool:
+    nonempty = [cell.strip() for cell in row if cell.strip()]
+    if not nonempty:
+        return True
+    numeric_like = sum(
+        1
+        for cell in nonempty
+        if all(ch.isdigit() or ch in ".,+-±/%~()[] \t" for ch in cell)
+    )
+    return numeric_like == len(nonempty)
+
+
 def table_to_markdown(
     table: list[list[str | None]],
+    *,
+    detect_header: bool = False,
 ) -> str:
-    """将二维文本表格转成不依赖表头语义的Markdown网格。"""
+    """将二维文本表格转成Markdown网格，可选启用简单表头行检测。"""
     if not table:
         return "| |\n|---|"
 
@@ -113,8 +127,25 @@ def table_to_markdown(
         )
 
     separator = ["---"] * column_count
+    if detect_header and _row_looks_like_data_only(normalized_rows[0]):
+        synthetic_header = [f"Col {idx + 1}" for idx in range(column_count)]
+        lines = [
+            "| " + " | ".join(synthetic_header) + " |",
+            "| " + " | ".join(separator) + " |",
+        ]
+        lines.extend(
+            "| " + " | ".join(row) + " |"
+            for row in normalized_rows
+        )
+        return "\n".join(lines)
+
+    header_cells = (
+        [f"**{cell}**" if cell else "" for cell in normalized_rows[0]]
+        if detect_header
+        else normalized_rows[0]
+    )
     lines = [
-        "| " + " | ".join(normalized_rows[0]) + " |",
+        "| " + " | ".join(header_cells) + " |",
         "| " + " | ".join(separator) + " |",
     ]
     lines.extend(
@@ -267,6 +298,7 @@ def emit_table_candidate(
     save_rotated_table_image: Callable[..., tuple[int, int]],
     write_table_csv: Callable[..., None] = write_table_csv,
     table_to_markdown: Callable[[list], str] = table_to_markdown,
+    defer_artifact_write: bool = False,
 ) -> dict:
     """Emit one table candidate after table/visual ownership arbitration."""
     table = candidate["table"]
@@ -426,7 +458,10 @@ def emit_table_candidate(
         }
 
     if not candidate["will_emit_if_unclaimed"]:
-        write_table_csv(path=csv_path, table=extracted_reflowed)
+        if not defer_artifact_write:
+            write_table_csv(path=csv_path, table=extracted_reflowed)
+        else:
+            record["csv_path"] = None
         record["emitted"] = False
         return {
             "record": record,
@@ -437,7 +472,8 @@ def emit_table_candidate(
             "screenshot_seconds": 0.0,
         }
 
-    write_table_csv(path=csv_path, table=extracted_reflowed)
+    if not defer_artifact_write:
+        write_table_csv(path=csv_path, table=extracted_reflowed)
     excluded_rect: fitz.Rect | None = None
     markdown_element: dict | None = None
     image_path: Path | None = None
@@ -475,28 +511,29 @@ def emit_table_candidate(
         }
     elif candidate["should_render_table_image"]:
         excluded_rect = fitz.Rect(table_render_source_bbox)
-        screenshot_started = time.perf_counter()
-        clip = padded_table_candidate_clip(
-            candidate=candidate,
-            bbox=table_render_source_bbox,
-            page_rect=page.rect,
-        )
-        pixmap = page.get_pixmap(
-            clip=clip,
-            dpi=table_image_dpi,
-            alpha=False,
-        )
         image_name = (
             f"page_{page_number:03d}_table_{display_table_number:02d}"
             f"_rotated_{rotation_degrees:+d}.png"
         )
         image_path = table_images_dir / image_name
-        image_width, image_height = save_rotated_table_image(
-            pixmap=pixmap,
-            image_path=image_path,
-            rotation_degrees=rotation_degrees,
-        )
-        screenshot_elapsed = time.perf_counter() - screenshot_started
+        if not defer_artifact_write:
+            screenshot_started = time.perf_counter()
+            clip = padded_table_candidate_clip(
+                candidate=candidate,
+                bbox=table_render_source_bbox,
+                page_rect=page.rect,
+            )
+            pixmap = page.get_pixmap(
+                clip=clip,
+                dpi=table_image_dpi,
+                alpha=False,
+            )
+            image_width, image_height = save_rotated_table_image(
+                pixmap=pixmap,
+                image_path=image_path,
+                rotation_degrees=rotation_degrees,
+            )
+            screenshot_elapsed = time.perf_counter() - screenshot_started
         embedded = True
         auto_rotated = rotation_degrees != 0
         rotation_note = (
@@ -567,6 +604,8 @@ def emit_table_candidate(
     record["image_width"] = image_width
     record["image_height"] = image_height
     record["screenshot_seconds"] = round(screenshot_elapsed, 6)
+    if defer_artifact_write:
+        record["_deferred_table_candidate"] = candidate
     return {
         "record": record,
         "markdown_element": markdown_element,
@@ -575,3 +614,84 @@ def emit_table_candidate(
         "auto_rotated": auto_rotated,
         "screenshot_seconds": screenshot_elapsed,
     }
+
+
+def materialize_surviving_table_artifacts(
+    *,
+    page: fitz.Page,
+    table_records: list[dict],
+    table_markdown_elements: list[dict],
+    table_image_dpi: int,
+    padded_table_candidate_clip: Callable[..., fitz.Rect],
+    save_rotated_table_image: Callable[..., tuple[int, int]],
+    write_table_csv: Callable[..., None] = write_table_csv,
+) -> tuple[int, float]:
+    """Write CSV and screenshot files only for surviving emitted tables.
+
+    在Claim仲裁后仅为最终存活且写入Markdown的表格写出CSV与截图。
+    """
+
+    emitted_claim_ids = {
+        element.get("claim_id")
+        for element in table_markdown_elements
+        if element.get("claim_id") is not None
+    }
+    written_count = 0
+    screenshot_seconds = 0.0
+
+    for record in table_records:
+        candidate = record.pop("_deferred_table_candidate", None)
+        claim_id = record.get("claim_id")
+        is_emitted = (
+            record.get("claim_resolution", {}).get("active", True)
+            and record.get("emitted") is not False
+            and not record.get("claimed_by_visual_region", False)
+            and not record.get("output_suppressed_by_composite", False)
+            and (claim_id in emitted_claim_ids if claim_id is not None else True)
+        )
+        if not is_emitted:
+            continue
+
+        raw_csv_path = record.get("csv_path")
+        if raw_csv_path:
+            csv_path = Path(raw_csv_path)
+            if not csv_path.is_file():
+                write_table_csv(
+                    path=csv_path,
+                    table=record.get("reflowed_data") or [],
+                )
+                written_count += 1
+
+        raw_image_path = record.get("image_path")
+        if record.get("rendered_as_image") and raw_image_path:
+            image_path = Path(raw_image_path)
+            if not image_path.is_file():
+                render_bbox = fitz.Rect(
+                    record.get("render_bbox") or record["bbox"]
+                ).normalize()
+                clip = padded_table_candidate_clip(
+                    candidate=candidate or record,
+                    bbox=render_bbox,
+                    page_rect=page.rect,
+                )
+                started = time.perf_counter()
+                pixmap = page.get_pixmap(
+                    clip=clip,
+                    dpi=table_image_dpi,
+                    alpha=False,
+                )
+                image_width, image_height = save_rotated_table_image(
+                    pixmap=pixmap,
+                    image_path=image_path,
+                    rotation_degrees=int(
+                        record.get("csv_rotation_degrees") or 0
+                    ),
+                )
+                elapsed = time.perf_counter() - started
+                screenshot_seconds += elapsed
+                record["image_width"] = image_width
+                record["image_height"] = image_height
+                record["screenshot_seconds"] = round(elapsed, 6)
+                written_count += 1
+
+    return written_count, screenshot_seconds

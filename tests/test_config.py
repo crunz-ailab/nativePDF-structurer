@@ -61,14 +61,41 @@ class RunConfigTests(unittest.TestCase):
                 output_dir=Path(source.name).with_suffix(""),
                 enable_pdf_outline_heading_assignment=False,
                 force_pure_text_table_to_markdown=True,
+                emit_triage_manifest=False,
+                strip_header_footer_text=False,
+                include_page_number_in_title=False,
+                emit_page_notes=False,
+                reflow_paragraphs=True,
+                workers=4,
             )
 
         self.assertTrue(default_config.enable_pdf_outline_heading_assignment)
         self.assertFalse(default_config.force_pure_text_table_to_markdown)
+        self.assertTrue(default_config.emit_triage_manifest)
+        self.assertTrue(default_config.strip_header_footer_text)
+        self.assertTrue(default_config.include_page_number_in_title)
+        self.assertTrue(default_config.emit_page_notes)
+        self.assertFalse(default_config.reflow_paragraphs)
+        self.assertEqual(default_config.workers, 1)
         self.assertFalse(
             override_config.enable_pdf_outline_heading_assignment
         )
         self.assertTrue(override_config.force_pure_text_table_to_markdown)
+        self.assertFalse(override_config.emit_triage_manifest)
+        self.assertFalse(override_config.strip_header_footer_text)
+        self.assertFalse(override_config.include_page_number_in_title)
+        self.assertFalse(override_config.emit_page_notes)
+        self.assertTrue(override_config.reflow_paragraphs)
+        self.assertEqual(override_config.workers, 4)
+
+    def test_workers_must_be_positive(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as source:
+            with self.assertRaisesRegex(ValueError, "workers"):
+                RunConfig(
+                    source_pdf=source.name,
+                    output_dir=Path(source.name).with_suffix(""),
+                    workers=0,
+                )
 
     def test_formula_output_mode_is_validated(self) -> None:
         with tempfile.NamedTemporaryFile(suffix=".pdf") as source:

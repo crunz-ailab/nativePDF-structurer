@@ -9,6 +9,7 @@ import fitz
 from nativePDF_structurer.table_output import (
     emit_table_candidate,
     infer_table_rotation,
+    materialize_surviving_table_artifacts,
     normalize_table_shape,
     rotate_table_data,
     table_to_markdown,
@@ -162,6 +163,109 @@ class TableOutputTests(unittest.TestCase):
             "pure_text_markdown_table",
         )
         self.assertFalse(result["embedded"])
+
+    def test_table_to_markdown_optional_header_detection(self):
+        numeric_first_row = [["10", "20"], ["30", "40"]]
+        self.assertEqual(
+            table_to_markdown(numeric_first_row, detect_header=False),
+            "| 10 | 20 |\n| --- | --- |\n| 30 | 40 |",
+        )
+        self.assertEqual(
+            table_to_markdown(numeric_first_row, detect_header=True),
+            "| Col 1 | Col 2 |\n| --- | --- |\n| 10 | 20 |\n| 30 | 40 |",
+        )
+        text_header_row = [["Model", "Rating"], ["10", "20"]]
+        self.assertEqual(
+            table_to_markdown(text_header_row, detect_header=True),
+            "| **Model** | **Rating** |\n| --- | --- |\n| 10 | 20 |",
+        )
+
+    def test_deferred_table_artifacts_write_only_surviving_emitted_tables(self):
+        class Page:
+            rect = fitz.Rect(0, 0, 100, 100)
+
+            def __init__(self):
+                self.calls = []
+
+            def get_pixmap(self, **kwargs):
+                self.calls.append(kwargs)
+                return object()
+
+        page = Page()
+        csv_calls = []
+        img_calls = []
+        kwargs = self.common_kwargs()
+        kwargs["page"] = page
+        kwargs["save_rotated_table_image"] = lambda **kw: (
+            img_calls.append(kw) or (120, 60)
+        )
+
+        # Surviving table
+        surviving = emit_table_candidate(
+            candidate=candidate_fixture(
+                table_number=1,
+                should_render_table_image=True,
+                will_emit_if_unclaimed=True,
+                exceeds_threshold=True,
+            ),
+            write_table_csv=lambda **kw: csv_calls.append(kw),
+            defer_artifact_write=True,
+            **kwargs,
+        )
+        # Suppressed table (not in surviving markdown_elements)
+        suppressed = emit_table_candidate(
+            candidate=candidate_fixture(
+                table_number=2,
+                csv_name="page_001_table_02.csv",
+                csv_path=Path("tables/page_001_table_02.csv"),
+                should_render_table_image=True,
+                will_emit_if_unclaimed=True,
+                exceeds_threshold=True,
+            ),
+            write_table_csv=lambda **kw: csv_calls.append(kw),
+            defer_artifact_write=True,
+            **kwargs,
+        )
+        # Small non-emitted table
+        non_emitted = emit_table_candidate(
+            candidate=candidate_fixture(
+                table_number=3,
+                csv_name="page_001_table_03.csv",
+                csv_path=Path("tables/page_001_table_03.csv"),
+            ),
+            write_table_csv=lambda **kw: csv_calls.append(kw),
+            defer_artifact_write=True,
+            **kwargs,
+        )
+
+        # Nothing written yet!
+        self.assertEqual(csv_calls, [])
+        self.assertEqual(img_calls, [])
+        self.assertEqual(page.calls, [])
+        self.assertIsNone(non_emitted["record"]["csv_path"])
+
+        surviving["markdown_element"]["claim_id"] = "page#1:table#1"
+        suppressed["record"]["claim_resolution"] = {"active": False}
+
+        written_count, _ = materialize_surviving_table_artifacts(
+            page=page,
+            table_records=[
+                surviving["record"],
+                suppressed["record"],
+                non_emitted["record"],
+            ],
+            table_markdown_elements=[surviving["markdown_element"]],
+            table_image_dpi=200,
+            padded_table_candidate_clip=kwargs["padded_table_candidate_clip"],
+            save_rotated_table_image=kwargs["save_rotated_table_image"],
+            write_table_csv=lambda **kw: csv_calls.append(kw),
+        )
+        self.assertEqual(written_count, 2)
+        self.assertEqual(len(csv_calls), 1)
+        self.assertEqual(len(img_calls), 1)
+        self.assertEqual(len(page.calls), 1)
+        self.assertEqual(surviving["record"]["image_width"], 120)
+        self.assertEqual(surviving["record"]["image_height"], 60)
 
 
 if __name__ == "__main__":

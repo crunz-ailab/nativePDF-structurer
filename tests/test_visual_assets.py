@@ -540,6 +540,59 @@ class VisualAssetPrimitiveTests(unittest.TestCase):
         self.assertEqual(owned_text, [])
         self.assertEqual(claims[0]["feature_element_ids"], ["d:0"])
 
+    def test_render_visual_regions_defer_render_skips_pixmap(self) -> None:
+        class FakePage:
+            rect = fitz.Rect(0, 0, 100, 100)
+
+            def __init__(self) -> None:
+                self.calls = []
+
+            def get_pixmap(self, **kwargs):
+                self.calls.append(kwargs)
+                raise AssertionError("should not render during deferred pass")
+
+        drawing = {"rect": fitz.Rect(10, 10, 30, 30)}
+        inventory = PageInventory(
+            page_number=1,
+            page_rect=fitz.Rect(0, 0, 100, 100),
+            drawings=[drawing],
+            image_blocks=[],
+            text_lines=[],
+        )
+        page = FakePage()
+        records, markdown, output_rects, owned_text, claims = (
+            render_visual_regions(
+                page=page,
+                page_number=1,
+                regions=[
+                    {
+                        "bbox": fitz.Rect(10, 10, 30, 30),
+                        "sort_source_bbox": fitz.Rect(10, 10, 30, 30),
+                        "content_bbox": fitz.Rect(10, 10, 30, 30),
+                        "drawing_count": 1,
+                        "component_count": 1,
+                        "included_text_line_count": 0,
+                        "included_image_count": 0,
+                        "drawing_element_ids": ["d:0"],
+                        "included_text_lines": [],
+                    }
+                ],
+                regions_dir=Path("visual_regions"),
+                page_inventory=inventory,
+                render_dpi=200,
+                sort_lines_in_reading_order=lambda **kwargs: kwargs["lines"],
+                create_claim_manifest=create_claim_manifest,
+                defer_render=True,
+            )
+        )
+        self.assertEqual(page.calls, [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(markdown), 1)
+        self.assertEqual(len(output_rects), 1)
+        self.assertEqual(records[0]["output_width"], 0)
+        self.assertEqual(records[0]["output_height"], 0)
+        self.assertEqual(claims[0]["feature_element_ids"], ["d:0"])
+
     def test_coarse_visual_regions_empty_input(self) -> None:
         page = type("Page", (), {"rect": fitz.Rect(0, 0, 100, 100)})()
         inventory = PageInventory(

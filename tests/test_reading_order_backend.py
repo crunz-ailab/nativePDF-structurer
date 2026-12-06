@@ -10,10 +10,13 @@ from nativePDF_structurer.reading_order_backend import (
     attach_narrow_text_domains_by_rows,
     coalesce_horizontal_text_fragments,
     create_reading_order_backend,
+    interleave_left_margin_side_headings,
     pair_repeated_same_row_columns,
     reparent_cross_column_leading_row,
+    sort_elements_with_gap_tree,
     split_gap_tree_nodes_by_horizontal_gaps,
     sort_lines_in_reading_order,
+    sort_visual_region_text_lines,
     transformed_reading_position,
 )
 
@@ -586,6 +589,109 @@ class ReadingOrderBackendTests(unittest.TestCase):
                 implementation=FakeSorter,
                 get_bbox=lambda item: item["id"],
             )
+
+    def test_visual_region_text_lines_keep_side_by_side_callouts_grouped(
+        self,
+    ) -> None:
+        lines = [
+            {"text": "左框第一行", "angle": 0, "bbox": fitz.Rect(60, 320, 150, 330)},
+            {"text": "右框第一行", "angle": 0, "bbox": fitz.Rect(360, 320, 500, 330)},
+            {"text": "左框第二行", "angle": 0, "bbox": fitz.Rect(60, 332, 150, 342)},
+            {"text": "右框第二行", "angle": 0, "bbox": fitz.Rect(360, 332, 500, 342)},
+        ]
+        ordered = sort_visual_region_text_lines(
+            lines=lines,
+            source_angle=0,
+            page_rect=fitz.Rect(0, 0, 595, 842),
+            row_tolerance_points=3.0,
+        )
+        self.assertEqual(
+            [item["text"] for item in ordered],
+            ["左框第一行", "左框第二行", "右框第一行", "右框第二行"],
+        )
+
+    def test_interleaves_left_margin_side_headings_with_right_prose(
+        self,
+    ) -> None:
+        left_node = [
+            self._text("关于本出版物", 42, 127, 130, 141),
+            self._text("下载固件", 42, 244, 150, 258),
+            self._text("和其他文件", 42, 260, 115, 274),
+        ]
+        right_node = [
+            self._text("第一段第一行", 210, 130, 550, 140),
+            self._text("第一段第二行", 210, 143, 400, 153),
+            self._text("第二段第一行", 210, 247, 550, 257),
+            self._text("第二段第二行", 210, 260, 440, 270),
+        ]
+        merged, meta = interleave_left_margin_side_headings(
+            [left_node, right_node],
+            fitz.Rect(0, 0, 595, 842),
+            row_tolerance_points=3.0,
+        )
+        self.assertTrue(meta["enabled"])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(
+            [item["text"] for item in merged[0]],
+            [
+                "关于本出版物",
+                "第一段第一行",
+                "第一段第二行",
+                "下载固件",
+                "和其他文件",
+                "第二段第一行",
+                "第二段第二行",
+            ],
+        )
+
+        # Also works when the right column is split into stacked nodes (e.g. by bullets).
+        right_top = [
+            self._text("段落一", 210, 130, 550, 140),
+            self._text("段落二", 210, 145, 550, 155),
+        ]
+        right_bottom = [
+            self._text("段落三", 210, 247, 550, 257),
+            self._text("段落四", 210, 260, 440, 270),
+        ]
+        split_merged, split_meta = interleave_left_margin_side_headings(
+            [left_node, right_top, right_bottom],
+            fitz.Rect(0, 0, 595, 842),
+            row_tolerance_points=3.0,
+        )
+        self.assertTrue(split_meta["enabled"])
+        self.assertEqual(
+            [[item["text"] for item in grp] for grp in split_merged],
+            [
+                ["关于本出版物", "段落一", "段落二"],
+                ["下载固件", "和其他文件", "段落三", "段落四"],
+            ],
+        )
+
+    def test_horizontal_barrier_keeps_banner_above_two_column_body(
+        self,
+    ) -> None:
+        elements = [
+            self._text("品牌左标", 50, 25, 120, 45),
+            self._text("主标题右栏", 260, 25, 450, 50),
+            self._text("左栏说明", 50, 130, 180, 145),
+            self._text("左栏图注", 50, 200, 180, 215),
+            self._text("右栏表格标题", 260, 130, 450, 145),
+            self._text("右栏表格内容", 260, 200, 450, 215),
+        ]
+        sorted_elements, meta = sort_elements_with_gap_tree(
+            elements=elements,
+            source_angle=0,
+            page_rect=fitz.Rect(0, 0, 595, 842),
+            horizontal_barrier_ys=[105.0],
+        )
+        texts = [item["text"] for item in sorted_elements]
+        self.assertTrue(meta["horizontal_rule_barriers"]["enabled"])
+        # Both banner items must precede every body item below y=105.
+        self.assertEqual(texts[:2], ["品牌左标", "主标题右栏"])
+        self.assertEqual(
+            texts[2:],
+            ["左栏说明", "左栏图注", "右栏表格标题", "右栏表格内容"],
+        )
 
 
 if __name__ == "__main__":

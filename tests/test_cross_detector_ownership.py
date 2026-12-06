@@ -10,9 +10,13 @@ from nativePDF_structurer.cross_detector_ownership import (
     build_table_visual_composite_output_groups,
     build_visual_text_block_keys,
     evaluate_source_cluster_local_bridge,
+    finalize_table_visual_composite_output_groups,
     resolve_table_visual_candidate_ownership,
 )
 from nativePDF_structurer.inventory import PageInventory
+from nativePDF_structurer.text_ownership import (
+    build_stage_f_text_ownership_preview,
+)
 
 
 class CrossDetectorOwnershipTests(unittest.TestCase):
@@ -149,6 +153,111 @@ class CrossDetectorOwnershipTests(unittest.TestCase):
         )
         self.assertEqual(table["output_group_role"], "member_table")
         self.assertEqual(visual["output_group_role"], "renderer")
+
+    def test_composite_finalization_unions_member_owned_bbox_and_captures_gap_text(
+        self,
+    ) -> None:
+        group = {
+            "output_group_id": "page#1:composite_visual#1",
+            "renderer_claim_id": "page#1:visual_region#1",
+            "member_claim_ids": [
+                "page#1:visual_region#1",
+                "page#1:table#1",
+            ],
+            "member_table_claim_ids": ["page#1:table#1"],
+            "member_table_bboxes": [[10.0, 20.0, 80.0, 60.0]],
+            "member_table_text_element_ids": [],
+            "member_visual_claim_ids": [],
+            "member_visual_bboxes": [],
+            "member_visual_text_element_ids": [],
+            "relations": [
+                {
+                    "table_claim_id": "page#1:table#1",
+                    "table_bbox": [10.0, 20.0, 80.0, 60.0],
+                    "table_text_element_ids": [],
+                }
+            ],
+            "visual_relations": [],
+        }
+        visual_record = {
+            "claim_id": "page#1:visual_region#1",
+            "bbox": [5.0, 5.0, 90.0, 30.0],
+            "content_bbox": [5.0, 5.0, 90.0, 30.0],
+        }
+        visual_markdown = {"claim_id": "page#1:visual_region#1"}
+        visual_claim = {
+            "claim_id": "page#1:visual_region#1",
+            "detector": "visual_region_detector",
+            "metadata": {},
+            "bbox": [5.0, 5.0, 90.0, 30.0],
+        }
+        table_claim = {
+            "claim_id": "page#1:table#1",
+            "detector": "table_detector",
+            "metadata": {},
+            "bbox": [10.0, 20.0, 80.0, 60.0],
+        }
+        resolution = {
+            "candidates": [
+                {
+                    "claim_id": "page#1:visual_region#1",
+                    "survives_preview": True,
+                    "owned_feature_bbox": [5.0, 5.0, 90.0, 30.0],
+                },
+                {
+                    "claim_id": "page#1:table#1",
+                    "survives_preview": True,
+                    # Member table won bottom drawing extending down to y=85.
+                    "owned_feature_bbox": [10.0, 20.0, 80.0, 85.0],
+                },
+            ]
+        }
+
+        summary = finalize_table_visual_composite_output_groups(
+            output_groups=[group],
+            resolution=resolution,
+            table_candidates=[{"table_number": 1}],
+            visual_records=[visual_record],
+            visual_markdown_elements=[visual_markdown],
+            table_claims=[table_claim],
+            visual_claims=[visual_claim],
+            dependencies=self.dependencies,
+        )
+
+        self.assertEqual(summary["active_group_count"], 1)
+        self.assertEqual(
+            group["composite_structure_bbox"],
+            [5.0, 5.0, 90.0, 85.0],
+        )
+        self.assertEqual(
+            visual_record["composite_structure_bbox"],
+            [5.0, 5.0, 90.0, 85.0],
+        )
+        self.assertEqual(
+            visual_claim["metadata"]["composite_structure_bbox"],
+            [5.0, 5.0, 90.0, 85.0],
+        )
+
+        # Stage F text ownership should evaluate gap/boundary text against the union.
+        gap_line = {"bbox": fitz.Rect(20, 68, 60, 78), "text": "Bottom callout"}
+        inventory = PageInventory(
+            page_number=1,
+            page_rect=fitz.Rect(0, 0, 100, 100),
+            drawings=[],
+            image_blocks=[],
+            text_lines=[gap_line],
+        )
+        preview = build_stage_f_text_ownership_preview(
+            inventory=inventory,
+            claims=[visual_claim, table_claim],
+            resolution=resolution,
+            emitted_claim_ids={"page#1:visual_region#1"},
+            overlap_threshold=0.50,
+        )
+        self.assertEqual(
+            preview["owner_by_text_element_id"].get("t:0"),
+            "page#1:visual_region#1",
+        )
 
 
 if __name__ == "__main__":

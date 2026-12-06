@@ -31,6 +31,8 @@ def build_reflowed_page_text(
     *,
     line_is_inside_any_table: Callable[..., bool],
     sort_elements_with_gap_tree: Callable[..., tuple[list[dict], dict]],
+    horizontal_barrier_ys: list[float] | None = None,
+    reflow_paragraphs: bool = False,
 ) -> tuple[dict, dict[str, str]]:
     """
     处理表格外文本：
@@ -125,16 +127,27 @@ def build_reflowed_page_text(
         if not group_lines:
             continue
 
-        sorted_lines, gaptree_metadata = (
-            sort_elements_with_gap_tree(
-                elements=group_lines,
-                source_angle=angle,
-                page_rect=page_rect,
+        if angle == 0 and horizontal_barrier_ys:
+            sorted_lines, gaptree_metadata = (
+                sort_elements_with_gap_tree(
+                    elements=group_lines,
+                    source_angle=angle,
+                    page_rect=page_rect,
+                    horizontal_barrier_ys=horizontal_barrier_ys,
+                )
             )
-        )
+        else:
+            sorted_lines, gaptree_metadata = (
+                sort_elements_with_gap_tree(
+                    elements=group_lines,
+                    source_angle=angle,
+                    page_rect=page_rect,
+                )
+            )
 
         markdown_text = format_sorted_lines_as_markdown(
-            sorted_lines
+            sorted_lines,
+            reflow_paragraphs=reflow_paragraphs,
         )
 
         if markdown_text:

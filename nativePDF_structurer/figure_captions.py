@@ -27,6 +27,7 @@ def classify_figure_caption_roles(
     excluded_rects: list[fitz.Rect],
     page_rect: fitz.Rect,
     *,
+    source_image_records: list[dict] | None = None,
     label_pattern: object,
     max_text_characters: int,
     max_vertical_gap_multiplier: float,
@@ -67,7 +68,21 @@ def classify_figure_caption_roles(
         if line_rect.height > 0:
             line_heights.append(line_rect.height)
 
-    if not external_lines or not visual_records:
+    figure_targets: list[tuple[str, dict]] = [
+        ("visual_region", record)
+        for record in visual_records
+        if record.get("claim_resolution", {}).get("active", True)
+    ]
+    for record in source_image_records or []:
+        if not record.get("claim_resolution", {}).get("active", True):
+            continue
+        if record.get("mode") not in (None, "direct_copy", "rendered_composite"):
+            continue
+        if not record.get("output_path") and not record.get("bbox"):
+            continue
+        figure_targets.append(("source_image", record))
+
+    if not external_lines or not figure_targets:
         return []
 
     median_line_height = (
@@ -85,22 +100,25 @@ def classify_figure_caption_roles(
     claimed_caption_line_ids: set[int] = set()
     caption_records: list[dict] = []
 
-    ordered_visual_records = sorted(
-        visual_records,
-        key=lambda record: (
-            fitz.Rect(
-                record.get("render_bbox", record.get("bbox"))
-            ).y0,
-            fitz.Rect(
-                record.get("render_bbox", record.get("bbox"))
-            ).x0,
-            record.get("region_number", 0),
+    def target_bbox(record: dict) -> fitz.Rect:
+        raw = (
+            record.get("render_bbox")
+            or record.get("output_bbox")
+            or record.get("bbox")
+        )
+        return fitz.Rect(raw).normalize() if raw is not None else fitz.Rect()
+
+    ordered_targets = sorted(
+        figure_targets,
+        key=lambda item: (
+            target_bbox(item[1]).y0,
+            target_bbox(item[1]).x0,
+            0 if item[0] == "visual_region" else 1,
+            item[1].get("region_number", 0),
         ),
     )
-    for record in ordered_visual_records:
-        visual_rect = fitz.Rect(
-            record.get("render_bbox", record.get("bbox"))
-        ).normalize()
+    for target_kind, record in ordered_targets:
+        visual_rect = target_bbox(record)
         if visual_rect.is_empty:
             continue
         candidates: list[dict] = []
@@ -183,6 +201,7 @@ def classify_figure_caption_roles(
                 "text": " ".join(
                     str(caption_line.get("text", "")).split()
                 ),
+                "target_kind": target_kind,
                 "target_claim_id": record.get("claim_id"),
                 "target_region_number": record.get(
                     "region_number"

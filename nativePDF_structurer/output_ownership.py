@@ -86,6 +86,8 @@ def apply_claim_resolution_to_outputs(
             active_records.append(record)
             continue
 
+        record.pop("_deferred_image_bytes", None)
+        record.pop("_deferred_table_candidate", None)
         suppressed_actions.append(
             {
                 "output_kind": output_kind,

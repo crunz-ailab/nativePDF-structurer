@@ -78,6 +78,7 @@ class DocumentationContractTests(unittest.TestCase):
                 "ArtifactEmitter",
                 "ArtifactEmitter.write_markdown_document",
                 "ArtifactEmitter.write_parse_result_markdown",
+                "ArtifactEmitter.write_parse_result_triage_manifest",
                 "ArtifactEmitter.write_json",
                 "ArtifactEmitter.write_parse_result_debug_json",
             ),
@@ -106,7 +107,7 @@ class DocumentationContractTests(unittest.TestCase):
 
     def test_all_module_docstrings_follow_bilingual_google_style(self) -> None:
         module_paths = sorted((ROOT / "nativePDF_structurer").glob("*.py"))
-        self.assertEqual(len(module_paths), 40)
+        self.assertEqual(len(module_paths), 42)
 
         for path in module_paths:
             with self.subTest(module=path.name):

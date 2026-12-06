@@ -100,6 +100,42 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="emit pure-text tables as Markdown regardless of cell count",
     )
+    parser.add_argument(
+        "--triage-manifest",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="write triage_manifest.json for downstream VLM/OCR routing",
+    )
+    parser.add_argument(
+        "--strip-header-footer-text",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="exclude text inside confirmed repeating header/footer bands",
+    )
+    parser.add_argument(
+        "--include-page-number-in-title",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="append physical (Page N) provenance to outline-named page titles",
+    )
+    parser.add_argument(
+        "--page-notes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="emit explanatory table/visual-region note blockquotes on each page",
+    )
+    parser.add_argument(
+        "--reflow-paragraphs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="merge wrapped prose lines into natural paragraphs instead of hard line breaks",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of page-level worker processes (default: 1)",
+    )
     return parser
 
 
@@ -128,6 +164,12 @@ def main(argv: list[str] | None = None) -> int:
         force_pure_text_table_to_markdown=(
             args.force_pure_text_table_to_markdown
         ),
+        emit_triage_manifest=args.triage_manifest,
+        strip_header_footer_text=args.strip_header_footer_text,
+        include_page_number_in_title=args.include_page_number_in_title,
+        emit_page_notes=args.page_notes,
+        reflow_paragraphs=args.reflow_paragraphs,
+        workers=args.workers,
     )
     run(config)
     return 0

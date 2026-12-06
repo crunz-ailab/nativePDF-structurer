@@ -26,6 +26,12 @@ class CommandLineInterfaceTests(unittest.TestCase):
             "--formula-output",
             "--pdf-outline-heading-assignment",
             "--force-pure-text-table-to-markdown",
+            "--triage-manifest",
+            "--strip-header-footer-text",
+            "--include-page-number-in-title",
+            "--page-notes",
+            "--reflow-paragraphs",
+            "--workers",
         ):
             self.assertIn(option, help_text)
 

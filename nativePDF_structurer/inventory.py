@@ -27,11 +27,17 @@ Key invariants:
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import math
 
 import fitz
 
 from .claims import CLAIM_DETECTOR_PRIORITY, claim_effective_priority
 from .geometry import drawing_item_bbox, rect_area, rect_center, union_rects
+
+
+_SPATIAL_GRID_CELL_POINTS = 64.0
+_SPATIAL_GRID_MIN_ELEMENTS = 32
+_SPATIAL_GRID_MAX_CELLS_PER_RECT = 256
 
 
 class PageInventory:
@@ -52,6 +58,18 @@ class PageInventory:
         self.page_rect = fitz.Rect(page_rect)
         self.entries: dict[str, dict] = {}
         self._by_kind: dict[str, list[str]] = defaultdict(list)
+        self._order_by_id: dict[str, int] = {}
+        self._grid_by_kind: dict[
+            str, dict[tuple[int, int], list[tuple[int, str]]]
+        ] = {}
+        self._grid_overflow_by_kind: dict[
+            str, list[tuple[int, str]]
+        ] = defaultdict(list)
+        self.endpoint_marker_cache: tuple[
+            list[dict],
+            dict[tuple[int, int], list[int]],
+            dict[int, int],
+        ] | None = None
         self._payload_identity_to_id: dict[tuple[str, int], str] = {}
         self._drawing_item_ids_by_parent_identity: dict[
             int,
@@ -102,8 +120,110 @@ class PageInventory:
             "labels": {},
             "owner": None,
         }
+        order_index = len(self._by_kind[kind])
         self._by_kind[kind].append(element_id)
+        self._order_by_id[element_id] = order_index
         self._payload_identity_to_id[(kind, id(payload))] = element_id
+        grid = self._grid_by_kind.get(kind)
+        if grid is not None:
+            self._insert_into_grid(
+                kind,
+                grid,
+                order_index,
+                element_id,
+                bbox,
+            )
+
+    @staticmethod
+    def _grid_cell_range(
+        rect: fitz.Rect,
+    ) -> tuple[int, int, int, int] | None:
+        if not (
+            math.isfinite(rect.x0)
+            and math.isfinite(rect.x1)
+            and math.isfinite(rect.y0)
+            and math.isfinite(rect.y1)
+        ):
+            return None
+        cell = _SPATIAL_GRID_CELL_POINTS
+        c0 = math.floor(rect.x0 / cell)
+        c1 = math.floor(rect.x1 / cell)
+        r0 = math.floor(rect.y0 / cell)
+        r1 = math.floor(rect.y1 / cell)
+        if (c1 - c0 + 1) * (r1 - r0 + 1) > _SPATIAL_GRID_MAX_CELLS_PER_RECT:
+            return None
+        return (c0, c1, r0, r1)
+
+    def _insert_into_grid(
+        self,
+        kind: str,
+        grid: dict[tuple[int, int], list[tuple[int, str]]],
+        order_index: int,
+        element_id: str,
+        bbox: fitz.Rect,
+    ) -> None:
+        cell_range = self._grid_cell_range(bbox)
+        item = (order_index, element_id)
+        if cell_range is None:
+            self._grid_overflow_by_kind[kind].append(item)
+            return
+        c0, c1, r0, r1 = cell_range
+        for col in range(c0, c1 + 1):
+            for row in range(r0, r1 + 1):
+                grid[(col, row)].append(item)
+
+    def _ensure_spatial_grid(
+        self,
+        kind: str,
+    ) -> dict[tuple[int, int], list[tuple[int, str]]] | None:
+        ids = self._by_kind.get(kind)
+        if not ids or len(ids) < _SPATIAL_GRID_MIN_ELEMENTS:
+            return None
+        grid = self._grid_by_kind.get(kind)
+        if grid is not None:
+            return grid
+        grid = defaultdict(list)
+        self._grid_overflow_by_kind[kind] = []
+        for order_index, element_id in enumerate(ids):
+            self._insert_into_grid(
+                kind,
+                grid,
+                order_index,
+                element_id,
+                self.entries[element_id]["bbox"],
+            )
+        self._grid_by_kind[kind] = grid
+        return grid
+
+    def _candidate_ids_for_rect(
+        self,
+        kind: str,
+        rect: fitz.Rect,
+    ) -> list[str]:
+        grid = self._ensure_spatial_grid(kind)
+        if grid is None:
+            return self._by_kind.get(kind, [])
+        cell_range = self._grid_cell_range(rect)
+        if cell_range is None:
+            return self._by_kind.get(kind, [])
+        c0, c1, r0, r1 = cell_range
+        seen: dict[int, str] = {}
+        for col in range(c0, c1 + 1):
+            for row in range(r0, r1 + 1):
+                bucket = grid.get((col, row))
+                if not bucket:
+                    continue
+                for order_index, element_id in bucket:
+                    if order_index not in seen:
+                        seen[order_index] = element_id
+        for order_index, element_id in self._grid_overflow_by_kind.get(
+            kind, ()
+        ):
+            if order_index not in seen:
+                seen[order_index] = element_id
+        if not seen:
+            return []
+        return [seen[idx] for idx in sorted(seen)]
 
     def register_table_container(
         self,
@@ -239,7 +359,7 @@ class PageInventory:
         )
         matched: list[str] = []
         for kind in kinds:
-            for element_id in self._by_kind.get(kind, []):
+            for element_id in self._candidate_ids_for_rect(kind, rect):
                 if allowed is not None and element_id not in allowed:
                     continue
                 element_bbox = self.entries[element_id]["bbox"]
@@ -264,7 +384,7 @@ class PageInventory:
         return [
             element_id
             for kind in kinds
-            for element_id in self._by_kind.get(kind, [])
+            for element_id in self._candidate_ids_for_rect(kind, rect)
             if rect.contains(rect_center(self.entries[element_id]["bbox"]))
         ]
 
@@ -362,11 +482,11 @@ class PageInventory:
             == int(winner.get("feature_count", 0))
         ]
 
-        if len(same_priority) < len(ranked):
+        if len(same_priority) == 1:
             resolution_reason = "detector_priority"
-        elif len(same_confidence) > 1 and len(same_feature_count) < len(same_confidence):
+        elif len(same_confidence) == 1:
             resolution_reason = "confidence"
-        elif len(same_feature_count) > 1:
+        elif len(same_feature_count) == 1:
             resolution_reason = "feature_count"
         else:
             resolution_reason = "stable_claim_id"

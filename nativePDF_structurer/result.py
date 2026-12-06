@@ -69,3 +69,4 @@ class ParseResult:
     composite_output_groups: list[Record] = field(default_factory=list)
     summary: Record = field(default_factory=dict)
     document_ir: Record = field(default_factory=dict)
+    triage_manifest: Record = field(default_factory=dict)

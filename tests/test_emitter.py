@@ -76,6 +76,23 @@ class ArtifactEmitterTests(unittest.TestCase):
                 "第一页\n\n第二页\n".encode("utf-8"),
             )
 
+    def test_parse_result_triage_manifest_writes_root_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = {
+                "schema": "nativePDF-structurer/triage-manifest",
+                "summary": {"page_count": 1},
+            }
+            result = ParseResult(triage_manifest=manifest)
+            path = ArtifactEmitter(
+                _layout(root)
+            ).write_parse_result_triage_manifest(result)
+            self.assertEqual(path.name, "triage_manifest.json")
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                manifest,
+            )
+
     def test_parse_result_debug_json_uses_stable_field_mapping(self) -> None:
         """Write every result-owned debug payload to its public filename."""
 
