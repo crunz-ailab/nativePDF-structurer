@@ -45,7 +45,7 @@ from typing import Any, Callable
 
 import fitz
 
-from .geometry import rect_area
+from .geometry import rect_area, union_rects
 from .inventory import PageInventory
 
 
@@ -1224,10 +1224,24 @@ def finalize_table_visual_composite_output_groups(
             if relation["table_claim_id"]
             in surviving_table_claim_ids
         ]
-        active_table_bboxes = [
-            relation["table_bbox"]
-            for relation in active_relations
-        ]
+        active_table_bboxes: list[list[float]] = []
+        for relation in active_relations:
+            member_rect = fitz.Rect(relation["table_bbox"]).normalize()
+            member_resolution = candidate_resolution_by_id.get(
+                relation["table_claim_id"]
+            )
+            owned_values = (
+                member_resolution.get("owned_feature_bbox")
+                if member_resolution is not None
+                else None
+            )
+            if owned_values is not None:
+                owned_rect = fitz.Rect(owned_values).normalize()
+                if not owned_rect.is_empty:
+                    member_rect = union_rects([member_rect, owned_rect])
+            active_table_bboxes.append(
+                [round(value, 3) for value in member_rect]
+            )
         active_table_text_ids = sorted(
             {
                 text_id
@@ -1243,10 +1257,26 @@ def finalize_table_visual_composite_output_groups(
             if relation["member_visual_claim_id"]
             in surviving_member_visual_claim_ids
         ]
-        active_visual_bboxes = [
-            relation["member_visual_bbox"]
-            for relation in active_visual_relations
-        ]
+        active_visual_bboxes: list[list[float]] = []
+        for relation in active_visual_relations:
+            member_rect = fitz.Rect(
+                relation["member_visual_bbox"]
+            ).normalize()
+            member_resolution = candidate_resolution_by_id.get(
+                relation["member_visual_claim_id"]
+            )
+            owned_values = (
+                member_resolution.get("owned_feature_bbox")
+                if member_resolution is not None
+                else None
+            )
+            if owned_values is not None:
+                owned_rect = fitz.Rect(owned_values).normalize()
+                if not owned_rect.is_empty:
+                    member_rect = union_rects([member_rect, owned_rect])
+            active_visual_bboxes.append(
+                [round(value, 3) for value in member_rect]
+            )
         active_visual_text_ids = sorted(
             {
                 text_id
@@ -1269,6 +1299,43 @@ def finalize_table_visual_composite_output_groups(
         visual_claim = visual_claim_by_id.get(renderer_claim_id)
 
         if active:
+            renderer_resolution = candidate_resolution_by_id.get(
+                renderer_claim_id
+            )
+            composite_rects: list[fitz.Rect] = []
+            if (
+                renderer_resolution is not None
+                and renderer_resolution.get("owned_feature_bbox")
+                is not None
+            ):
+                renderer_owned_rect = fitz.Rect(
+                    renderer_resolution["owned_feature_bbox"]
+                ).normalize()
+                if not renderer_owned_rect.is_empty:
+                    composite_rects.append(renderer_owned_rect)
+            elif visual_record is not None:
+                fallback_renderer_rect = fitz.Rect(
+                    visual_record.get("content_bbox")
+                    or visual_record.get("bbox")
+                ).normalize()
+                if not fallback_renderer_rect.is_empty:
+                    composite_rects.append(fallback_renderer_rect)
+            composite_rects.extend(
+                fitz.Rect(bbox).normalize()
+                for bbox in active_table_bboxes
+                if not fitz.Rect(bbox).normalize().is_empty
+            )
+            composite_rects.extend(
+                fitz.Rect(bbox).normalize()
+                for bbox in active_visual_bboxes
+                if not fitz.Rect(bbox).normalize().is_empty
+            )
+            composite_structure_bbox = (
+                [round(value, 3) for value in union_rects(composite_rects)]
+                if composite_rects
+                else None
+            )
+
             active_group_ids.append(group["output_group_id"])
             group["member_claim_ids"] = [
                 renderer_claim_id,
@@ -1291,9 +1358,13 @@ def finalize_table_visual_composite_output_groups(
                 active_visual_text_ids
             )
             group["visual_relations"] = active_visual_relations
+            group["composite_structure_bbox"] = composite_structure_bbox
 
             if visual_record is not None:
                 visual_record["output_group_active"] = True
+                visual_record["composite_structure_bbox"] = (
+                    composite_structure_bbox
+                )
                 visual_record[
                     "composite_member_table_claim_ids"
                 ] = surviving_table_claim_ids
@@ -1314,6 +1385,9 @@ def finalize_table_visual_composite_output_groups(
                 ] = active_visual_text_ids
             if visual_markdown is not None:
                 visual_markdown["output_group_active"] = True
+                visual_markdown["composite_structure_bbox"] = (
+                    composite_structure_bbox
+                )
                 visual_markdown[
                     "composite_member_table_claim_ids"
                 ] = surviving_table_claim_ids
@@ -1330,6 +1404,9 @@ def finalize_table_visual_composite_output_groups(
                 visual_claim["metadata"][
                     "output_group_active"
                 ] = True
+                visual_claim["metadata"]["composite_structure_bbox"] = (
+                    composite_structure_bbox
+                )
                 visual_claim["metadata"][
                     "composite_member_claim_ids"
                 ] = sorted(
@@ -1416,6 +1493,7 @@ def finalize_table_visual_composite_output_groups(
                 ] = False
         if visual_record is not None:
             visual_record["output_group_active"] = False
+            visual_record["composite_structure_bbox"] = None
             visual_record["composite_member_table_claim_ids"] = []
             visual_record["composite_member_table_bboxes"] = []
             visual_record[
@@ -1428,6 +1506,7 @@ def finalize_table_visual_composite_output_groups(
             ] = []
         if visual_markdown is not None:
             visual_markdown["output_group_active"] = False
+            visual_markdown["composite_structure_bbox"] = None
             visual_markdown["composite_member_table_claim_ids"] = []
             visual_markdown["composite_member_table_bboxes"] = []
             visual_markdown["composite_member_visual_claim_ids"] = []
@@ -1436,6 +1515,7 @@ def finalize_table_visual_composite_output_groups(
             visual_claim["metadata"][
                 "output_group_active"
             ] = False
+            visual_claim["metadata"]["composite_structure_bbox"] = None
             visual_claim["metadata"][
                 "composite_member_claim_ids"
             ] = []

@@ -44,6 +44,11 @@ from .outline_headings import (
     normalize_heading_match_text,
     strip_heading_number_prefix,
 )
+from .text_normalization import (
+    escape_markdown_inline_html,
+    font_prefers_simplified_door,
+    normalize_cjk_radicals,
+)
 from .rule_geometry import rule_element_ids
 from .table_structure import unique_rule_positions
 from .visual_assets import image_is_large_enough, image_rects_overlap
@@ -116,7 +121,13 @@ def extract_text_lines(page_dict: dict) -> list[dict]:
         for line_index, line in enumerate(block_lines):
             spans = line.get("spans", [])
             text = "".join(
-                span.get("text", "") for span in spans
+                normalize_cjk_radicals(
+                    span.get("text", ""),
+                    prefer_simplified_door=font_prefers_simplified_door(
+                        span.get("font")
+                    ),
+                )
+                for span in spans
             ).strip()
 
             if not text:
@@ -209,7 +220,8 @@ def build_pdf_outline_heading_index(
         if toc_entries is not None
         else document.get_toc(simple=False)
     ):
-        level, title, page_number, destination = toc_entry
+        level, raw_title, page_number, destination = toc_entry
+        title = normalize_cjk_radicals(str(raw_title))
         normalized_title = normalize_heading_match_text(title)
         if (
             page_number < 1
@@ -254,9 +266,9 @@ def build_pdf_outline_page_name_index(
     for entry_index, toc_entry in enumerate(toc_entries):
         if len(toc_entry) < 3:
             continue
-        level, title, target_page = toc_entry[:3]
+        level, raw_title, target_page = toc_entry[:3]
         level = max(1, int(level))
-        title = " ".join(str(title).split())
+        title = " ".join(normalize_cjk_radicals(str(raw_title)).split())
         target_page = int(target_page)
         if (
             not title
@@ -307,10 +319,17 @@ def build_pdf_outline_page_name_index(
 def format_markdown_pdf_page_title(
     page_number: int,
     outline_page_name: dict | None,
+    *,
+    include_page_number: bool = True,
 ) -> str:
     """返回目录驱动的Markdown页面二级标题。"""
     if outline_page_name and outline_page_name.get("title"):
-        return f"## {outline_page_name['title']}"
+        title = escape_markdown_inline_html(
+            normalize_cjk_radicals(str(outline_page_name["title"]))
+        )
+        if include_page_number:
+            return f"## {title} (Page {page_number})"
+        return f"## {title}"
     return f"## Page {page_number}"
 
 

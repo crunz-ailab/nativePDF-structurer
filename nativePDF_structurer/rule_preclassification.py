@@ -187,28 +187,61 @@ def detect_preclassified_rule_bands(
                 *(rule_element_ids(rule) for rule in pair_rules)
             )
 
-            band_text_lines = [
-                line
-                for line in text_lines
-                if line.get("kind", "text") == "text"
-                and line.get("angle", 0) == 0
-                and band_rect.contains(
-                    rect_center(fitz.Rect(line["bbox"]))
-                )
-            ]
+            has_spatial_index = (
+                hasattr(page_inventory, "ids_centred_in")
+                and hasattr(page_inventory, "ids_touching_rect")
+                and hasattr(page_inventory, "bbox_of")
+            )
+            if has_spatial_index:
+                band_text_lines = [
+                    line
+                    for text_id in page_inventory.ids_centred_in(
+                        band_rect,
+                        kinds=("text",),
+                    )
+                    for line in [page_inventory.payload_of(text_id)]
+                    if line.get("kind", "text") == "text"
+                    and line.get("angle", 0) == 0
+                ]
 
-            band_images = [
-                image
-                for image in source_images
-                if image_is_large_enough(
-                    image_rect=fitz.Rect(image["bbox"]),
-                    page_rect=page_rect,
-                )
-                and meaningful_overlap(
-                    band_rect,
-                    fitz.Rect(image["bbox"]),
-                )
-            ]
+                band_images = [
+                    image
+                    for image_id in page_inventory.ids_touching_rect(
+                        band_rect,
+                        kinds=("image",),
+                    )
+                    for image in [page_inventory.payload_of(image_id)]
+                    if image_is_large_enough(
+                        image_rect=fitz.Rect(image["bbox"]),
+                        page_rect=page_rect,
+                    )
+                    and meaningful_overlap(
+                        band_rect,
+                        fitz.Rect(image["bbox"]),
+                    )
+                ]
+            else:
+                band_text_lines = [
+                    line
+                    for line in text_lines
+                    if line.get("kind", "text") == "text"
+                    and line.get("angle", 0) == 0
+                    and band_rect.contains(
+                        rect_center(fitz.Rect(line["bbox"]))
+                    )
+                ]
+                band_images = [
+                    image
+                    for image in source_images
+                    if image_is_large_enough(
+                        image_rect=fitz.Rect(image["bbox"]),
+                        page_rect=page_rect,
+                    )
+                    and meaningful_overlap(
+                        band_rect,
+                        fitz.Rect(image["bbox"]),
+                    )
+                ]
 
             non_rule_drawings: list[dict] = []
             has_vertical_separator = (
@@ -219,15 +252,35 @@ def detect_preclassified_rule_bands(
                     bottom=bottom,
                 )
             )
-            for drawing in drawings:
-                drawing_id = page_inventory.id_for_payload(
-                    drawing,
-                    "drawing",
-                )
-                if drawing_id is None or drawing_id in pair_rule_ids:
+            if has_spatial_index:
+                band_candidate_drawings = [
+                    (
+                        drawing_id,
+                        page_inventory.payload_of(drawing_id),
+                        page_inventory.bbox_of(drawing_id),
+                    )
+                    for drawing_id in page_inventory.ids_touching_rect(
+                        band_rect,
+                        kinds=("drawing",),
+                    )
+                    if drawing_id in allowed_drawing_ids
+                ]
+            else:
+                band_candidate_drawings = [
+                    (
+                        drawing_id,
+                        drawing,
+                        fitz.Rect(drawing["rect"]).normalize(),
+                    )
+                    for drawing in drawings
+                    for drawing_id in [
+                        page_inventory.id_for_payload(drawing, "drawing")
+                    ]
+                    if drawing_id is not None
+                ]
+            for drawing_id, drawing, drawing_rect in band_candidate_drawings:
+                if drawing_id in pair_rule_ids:
                     continue
-
-                drawing_rect = fitz.Rect(drawing["rect"]).normalize()
                 if not meaningful_overlap(band_rect, drawing_rect):
                     continue
 
@@ -310,23 +363,9 @@ def detect_preclassified_rule_bands(
 
             all_band_drawing_ids = [
                 drawing_id
-                for drawing in drawings
-                for drawing_id in [
-                    page_inventory.id_for_payload(
-                        drawing,
-                        "drawing",
-                    )
-                ]
-                if drawing_id is not None
-                and (
-                    meaningful_overlap(
-                        band_rect,
-                        fitz.Rect(drawing["rect"]),
-                    )
-                    or band_rect.contains(
-                        rect_center(fitz.Rect(drawing["rect"]))
-                    )
-                )
+                for drawing_id, _, drawing_rect in band_candidate_drawings
+                if meaningful_overlap(band_rect, drawing_rect)
+                or band_rect.contains(rect_center(drawing_rect))
             ]
             all_band_drawing_ids = sorted(
                 set(all_band_drawing_ids).union(pair_rule_ids)

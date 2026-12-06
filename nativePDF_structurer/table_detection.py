@@ -56,6 +56,7 @@ import numpy as np
 from .geometry import rect_area, rect_center
 from .inventory import PageInventory
 from .page_context import PageRunContext
+from .text_normalization import normalize_table_data_cjk_radicals
 from .run_state import (
     DocumentRunMetrics,
     PageTableCandidateBuildResult,
@@ -71,12 +72,15 @@ from .table_structure import (
     GeometryFallbackTable,
     build_table_claims,
     classify_table_candidate_structure,
+    classify_table_visual_dominance,
     combine_native_and_fallback_tables,
     configure_table_container_claim,
     count_nonempty_table_cells,
     deduplicate_overlapping_table_candidates,
+    evaluate_table_grid_evidence,
     extract_geometry_table_data,
     merge_horizontal_rules_for_table_skeleton,
+    partition_table_container_drawings,
     refine_table_claim_confidence,
     table_claim_confidence,
     table_contains_complex_visual_content,
@@ -1201,7 +1205,7 @@ def build_page_table_candidates(
         page_context.detected_tables,
         start=1,
     ):
-        extracted_raw = table.extract()
+        extracted_raw = normalize_table_data_cjk_radicals(table.extract())
         raw_row_count = len(extracted_raw)
         raw_column_count = max(
             (len(row) for row in extracted_raw),
@@ -1223,6 +1227,7 @@ def build_page_table_candidates(
             page_rect=page.rect,
             drawing_axis_rule=dependencies.drawing_axis_rule,
             math_font_hints=dependencies.math_font_hints,
+            page_inventory=page_context.page_inventory,
         )
         force_markdown_table = (
             force_pure_text_table_to_markdown
@@ -1336,7 +1341,52 @@ def finalize_page_table_candidates(
         claim = claims_by_id.get(claim_id)
         if claim is None:
             continue
+        if candidate.get("structurally_valid_table", False):
+            table_bbox = fitz.Rect(candidate["bbox"]).normalize()
+            _, skeleton_ids, _ = partition_table_container_drawings(
+                claimed_element_ids=claim.get("claimed_element_ids", []),
+                table=candidate["table"],
+                table_bbox=table_bbox,
+                page_inventory=page_context.page_inventory,
+                page_rect=page.rect,
+                dependencies=dependencies.table_structure_dependencies,
+            )
+            grid_evidence = evaluate_table_grid_evidence(
+                claimed_element_ids=claim.get("claimed_element_ids", []),
+                table=candidate["table"],
+                table_bbox=table_bbox,
+                page_inventory=page_context.page_inventory,
+                tolerance=(
+                    dependencies.table_structure_dependencies.alignment_tolerance_points
+                ),
+                gap_tolerance=(
+                    dependencies.table_structure_dependencies.skeleton_horizontal_gap_points
+                ),
+            )
+            visual_valid, updated_audit = classify_table_visual_dominance(
+                table_structure_audit=candidate.get(
+                    "table_structure_audit", {}
+                ),
+                table_visual_metadata=candidate.get(
+                    "table_visual_metadata", {}
+                ),
+                skeleton_drawing_count=len(skeleton_ids),
+                grid_evidence=grid_evidence,
+            )
+            candidate["table_structure_audit"] = updated_audit
+            if not visual_valid:
+                candidate["structurally_valid_table"] = False
+                candidate["table_owns_full_visual_bbox"] = False
+
         if not candidate.get("structurally_valid_table", False):
+            rejection_reason = (
+                candidate.get("table_structure_audit", {}).get(
+                    "rejection_reason"
+                )
+            )
+            extra_reasons = {"rejected_sparse_non_table_candidate"}
+            if rejection_reason:
+                extra_reasons.add(f"rejected:{rejection_reason}")
             claim["claimed_element_ids"] = []
             claim["feature_element_ids"] = []
             claim["claimed_count"] = 0
@@ -1346,9 +1396,7 @@ def finalize_page_table_candidates(
                 "table_structure_audit", {}
             )
             claim["reason_codes"] = sorted(
-                set(claim.get("reason_codes", [])).union(
-                    {"rejected_sparse_non_table_candidate"}
-                )
+                set(claim.get("reason_codes", [])).union(extra_reasons)
             )
             claim["output_artifacts"] = []
             candidate["suppressed_before_ownership"] = True

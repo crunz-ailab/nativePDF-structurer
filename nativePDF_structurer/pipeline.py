@@ -39,7 +39,8 @@ Key invariants:
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, fields
 from typing import Any, Callable
 import json
 import time
@@ -166,6 +167,15 @@ class PageStageAdapterDependencies:
     sort_elements_with_gap_tree: Any
     unique_rule_positions: Any
     vertical_rule_connects_horizontal_pair: Any
+    STRIP_HEADER_FOOTER_TEXT: bool = True
+    EMIT_PAGE_NOTES: bool = True
+    REFLOW_PARAGRAPHS: bool = False
+    DEBUG_OUTPUT: bool = False
+    ENABLE_TABLE_HEADER_DETECTION: bool = False
+    DEFER_ARTIFACT_WRITES: bool = True
+    materialize_surviving_table_artifacts: Any = None
+    table_to_markdown: Any = None
+    write_table_csv: Any = None
 
 def initialize_page_context(
     page_index: int,
@@ -185,11 +195,9 @@ def initialize_page_context(
     page_started = time.perf_counter()
 
     drawing_started = time.perf_counter()
-    if page_index in document_run_state.drawings_cache:
-        page_drawings = document_run_state.drawings_cache[page_index]
-    else:
+    page_drawings = document_run_state.drawings_cache.pop(page_index, None)
+    if page_drawings is None:
         page_drawings = page.get_drawings()
-        document_run_state.drawings_cache[page_index] = page_drawings
     page_drawing_seconds = time.perf_counter() - drawing_started
     run_metrics.drawing_extraction_seconds += page_drawing_seconds
 
@@ -408,6 +416,8 @@ def prepare_page_geometry(
             page_number=page_number,
             audit_records=(
                 page_context.logical_horizontal_rule_audit
+                if dependencies.DEBUG_OUTPUT
+                else None
             ),
             minimum_horizontal_length_page_ratio=(
                 FALLBACK_TABLE_MIN_HORIZONTAL_LENGTH_PAGE_RATIO
@@ -632,6 +642,7 @@ def detect_page_visual_regions(
         logical_horizontal_rules=(
             page_context.logical_horizontal_rules
         ),
+        defer_render=dependencies.DEFER_ARTIFACT_WRITES,
     )
     document_run_state.metrics.visual_region_processing_seconds += (
         page_context.visual_region_seconds
@@ -663,6 +674,7 @@ def detect_page_visual_regions(
         start_region_number=(
             len(page_context.visual_region_records) + 1
         ),
+        defer_render=dependencies.DEFER_ARTIFACT_WRITES,
     )
     document_run_state.metrics.visual_region_processing_seconds += (
         preclassified_seconds
@@ -769,6 +781,17 @@ def propose_page_output_candidates(
             dependencies=cross_detector_ownership_dependencies,
         )
     )
+    table_markdown_formatter = (
+        partial(
+            dependencies.table_to_markdown,
+            detect_header=dependencies.ENABLE_TABLE_HEADER_DETECTION,
+        )
+        if dependencies.table_to_markdown is not None
+        else partial(
+            table_to_markdown,
+            detect_header=dependencies.ENABLE_TABLE_HEADER_DETECTION,
+        )
+    )
     for table_index, candidate in enumerate(
         page_context.table_candidates
     ):
@@ -784,6 +807,8 @@ def propose_page_output_candidates(
             table_image_dpi=TABLE_IMAGE_DPI,
             padded_table_candidate_clip=padded_table_candidate_clip,
             save_rotated_table_image=save_rotated_table_image,
+            table_to_markdown=table_markdown_formatter,
+            defer_artifact_write=dependencies.DEFER_ARTIFACT_WRITES,
         )
         page_context.table_records.append(emitted["record"])
         if emitted["markdown_element"] is not None:
@@ -873,6 +898,7 @@ def detect_page_source_images(
         drawings=page_context.drawings,
         source_images=page_context.source_images,
         page_inventory=page_context.page_inventory,
+        defer_write=dependencies.DEFER_ARTIFACT_WRITES,
     )
     document_run_state.metrics.source_image_processing_seconds += (
         page_context.source_image_seconds
@@ -1112,21 +1138,44 @@ def apply_page_boundary_ownership(
         source_application
     )
 
+    if dependencies.DEFER_ARTIFACT_WRITES:
+        materialize_fn = (
+            dependencies.materialize_surviving_table_artifacts
+            or materialize_surviving_table_artifacts
+        )
+        _, materialized_table_seconds = materialize_fn(
+            page=page,
+            table_records=page_context.table_records,
+            table_markdown_elements=page_context.table_markdown_elements,
+            table_image_dpi=dependencies.TABLE_IMAGE_DPI,
+            padded_table_candidate_clip=(
+                dependencies.padded_table_candidate_clip
+            ),
+            save_rotated_table_image=dependencies.save_rotated_table_image,
+            write_table_csv=(
+                dependencies.write_table_csv or write_table_csv
+            ),
+        )
+        document_run_state.metrics.table_screenshot_seconds += (
+            materialized_table_seconds
+        )
+
     audit_started = time.perf_counter()
-    finalize_logical_horizontal_rule_audit(
-        records=page_context.logical_horizontal_rule_audit,
-        page_number=page_number,
-        preclassified_rule_drawing_ids=set(
-            page_context.preclassified_rule_band_result[
-                "preclassified_rule_drawing_ids"
-            ]
-        ),
-        table_skeleton_drawing_ids=(
-            page_context.table_skeleton_drawing_ids
-        ),
-        detector_claims=page_context.detector_claims,
-        resolution=resolution,
-    )
+    if dependencies.DEBUG_OUTPUT:
+        finalize_logical_horizontal_rule_audit(
+            records=page_context.logical_horizontal_rule_audit,
+            page_number=page_number,
+            preclassified_rule_drawing_ids=set(
+                page_context.preclassified_rule_band_result[
+                    "preclassified_rule_drawing_ids"
+                ]
+            ),
+            table_skeleton_drawing_ids=(
+                page_context.table_skeleton_drawing_ids
+            ),
+            detector_claims=page_context.detector_claims,
+            resolution=resolution,
+        )
     document_run_state.metrics.logical_horizontal_rule_audit_finalize_seconds_total += (
         time.perf_counter() - audit_started
     )
@@ -1208,6 +1257,7 @@ def process_page_semantics(
         classify_figure_caption_roles(
             text_lines=page_context.text_lines,
             visual_records=page_context.visual_region_records,
+            source_image_records=page_context.source_image_records,
             excluded_rects=[
                 *page_context.header_footer_rects,
                 *page_context.excluded_table_rects,
@@ -1234,6 +1284,11 @@ def process_page_semantics(
         for record in page_context.table_records
     )
 
+    text_header_footer_exclusions = (
+        list(page_context.header_footer_rects)
+        if dependencies.STRIP_HEADER_FOOTER_TEXT
+        else list(page_context.vector_exclusion_rects)
+    )
     if formula_enabled:
         (
             page_context.formula_records,
@@ -1248,9 +1303,7 @@ def process_page_semantics(
                 *page_context.visual_region_text_rects,
                 *page_context.source_image_text_rects,
             ],
-            excluded_header_footer_rects=(
-                page_context.vector_exclusion_rects
-            ),
+            excluded_header_footer_rects=text_header_footer_exclusions,
             page_number=page_number,
             formula_dir=document_run_state.output_layout.formula_images,
             formula_image_dpi=FORMULA_IMAGE_DPI,
@@ -1314,7 +1367,7 @@ def process_page_semantics(
             ),
             occupied_non_text_rects=occupied_non_text_rects,
             excluded_text_rects=[
-                *page_context.vector_exclusion_rects,
+                *text_header_footer_exclusions,
                 *page_context.excluded_table_rects,
                 *page_context.visual_region_text_rects,
                 *page_context.source_image_text_rects,
@@ -1470,6 +1523,40 @@ def process_page_reading_order(
     render_gaptree_debug_image = dependencies.render_gaptree_debug_image
     sort_elements_with_gap_tree = dependencies.sort_elements_with_gap_tree
 
+    text_header_footer_exclusions = (
+        list(page_context.header_footer_rects)
+        if dependencies.STRIP_HEADER_FOOTER_TEXT
+        else list(page_context.vector_exclusion_rects)
+    )
+    occupied_non_text_rects = [
+        fitz.Rect(element.get("render_bbox", element["bbox"])).normalize()
+        for element in (
+            *page_context.table_markdown_elements,
+            *page_context.visual_region_markdown_elements,
+            *page_context.source_image_markdown_elements,
+            *page_context.formula_markdown_elements,
+        )
+        if element.get("kind", "text") != "text"
+    ]
+    barrier_exclusions = [
+        *occupied_non_text_rects,
+        *(fitz.Rect(rect).normalize() for rect in page_context.header_footer_rects),
+    ]
+    raw_barrier_ys: list[float] = []
+    min_barrier_width = page.rect.width * 0.70
+    for rule in page_context.logical_horizontal_rules:
+        rule_rect = fitz.Rect(rule["rect"]).normalize()
+        if rule_rect.width < min_barrier_width or rule_rect.height > 3.5:
+            continue
+        expanded = rule_rect + (-2.0, -2.0, 2.0, 2.0)
+        if any(expanded.intersects(excl) for excl in barrier_exclusions):
+            continue
+        raw_barrier_ys.append(float((rule_rect.y0 + rule_rect.y1) / 2.0))
+    horizontal_barrier_ys: list[float] = []
+    for barrier_y in sorted(raw_barrier_ys):
+        if not horizontal_barrier_ys or barrier_y - horizontal_barrier_ys[-1] > 4.0:
+            horizontal_barrier_ys.append(barrier_y)
+
     reflow_elements = [
         *page_context.text_lines,
         *page_context.text_separator_markdown_elements,
@@ -1484,9 +1571,7 @@ def process_page_reading_order(
     ) = build_reflowed_page_text(
         text_lines=reflow_elements,
         page_rect=page.rect,
-        excluded_header_footer_rects=(
-            page_context.vector_exclusion_rects
-        ),
+        excluded_header_footer_rects=text_header_footer_exclusions,
         excluded_table_rects=page_context.excluded_table_rects,
         excluded_visual_region_rects=[
             *page_context.visual_region_text_rects,
@@ -1495,6 +1580,8 @@ def process_page_reading_order(
         excluded_formula_rects=page_context.formula_text_rects,
         line_is_inside_any_table=line_is_inside_any_table,
         sort_elements_with_gap_tree=sort_elements_with_gap_tree,
+        horizontal_barrier_ys=horizontal_barrier_ys,
+        reflow_paragraphs=dependencies.REFLOW_PARAGRAPHS,
     )
     normal_direction_metadata = next(
         (
@@ -1525,7 +1612,7 @@ def process_page_reading_order(
                 debug_dpi=GAPTREE_DEBUG_DPI,
             )
         )
-    if page_context.embedded_table_count:
+    if dependencies.EMIT_PAGE_NOTES and page_context.embedded_table_count:
         page_context.markdown_lines.extend(
             [
                 "",
@@ -1534,7 +1621,7 @@ def process_page_reading_order(
                 "> 表格内容请以转正后的 PNG 和 CSV 为准。",
             ]
         )
-    if page_context.visual_region_rects:
+    if dependencies.EMIT_PAGE_NOTES and page_context.visual_region_rects:
         page_context.markdown_lines.extend(
             [
                 "",
@@ -1850,6 +1937,13 @@ class DocumentFinalizeDependencies:
     write_logical_horizontal_rule_report: Any
     write_source_image_report: Any
     write_visual_region_report: Any
+    run_emit_triage_manifest: bool = True
+    run_strip_header_footer_text: bool = True
+    run_include_page_number_in_title: bool = True
+    run_emit_page_notes: bool = True
+    run_reflow_paragraphs: bool = False
+    run_enable_table_header_detection: bool = False
+    run_workers: int = 1
 
 
 def _collect_document_finalize_statistics(
@@ -1982,6 +2076,15 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
     parse_result = dependencies.parse_result
     processed_pages = dependencies.processed_pages
     run_debug_output = dependencies.run_debug_output
+    run_emit_triage_manifest = dependencies.run_emit_triage_manifest
+    run_strip_header_footer_text = dependencies.run_strip_header_footer_text
+    run_include_page_number_in_title = dependencies.run_include_page_number_in_title
+    run_emit_page_notes = dependencies.run_emit_page_notes
+    run_reflow_paragraphs = dependencies.run_reflow_paragraphs
+    run_enable_table_header_detection = (
+        dependencies.run_enable_table_header_detection
+    )
+    run_workers = dependencies.run_workers
     run_enable_font_heading_inference = dependencies.run_enable_font_heading_inference
     run_enable_formula_detection = dependencies.run_enable_formula_detection
     run_formula_output_mode = dependencies.run_formula_output_mode
@@ -2033,6 +2136,17 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
         "serialized_header_footer_templates"
     ]
 
+    triage_manifest = build_triage_manifest(
+        source_pdf=run_source_pdf,
+        output_dir=run_output_dir,
+        pages=pages_output,
+        tables=tables_output,
+        visual_regions=visual_regions_output,
+        source_images=source_images_output,
+        formula_regions=formula_regions_output,
+    )
+    parse_result.triage_manifest = triage_manifest
+
     summary = {
         "tool": "PyMuPDF + Pillow",
         "pymupdf_version": fitz.VersionBind,
@@ -2056,7 +2170,11 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
                 "display the first entry as the page name; use the last "
                 "entry as the inherited section for following pages"
             ),
-            "markdown_format": "## {outline title}",
+            "markdown_format": (
+                "## {outline title} (Page N)"
+                if run_include_page_number_in_title
+                else "## {outline title}"
+            ),
             "fallback": "## Page N when no outline is available",
             "full_outline_path_storage": (
                 "pages_with_text_reflow.json:outline_page_name.outline_path"
@@ -2187,6 +2305,9 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
         "pure_text_table_mode": {
             "force_pure_text_table_to_markdown": (
                 run_force_pure_text_table_to_markdown
+            ),
+            "enable_table_header_detection": (
+                run_enable_table_header_detection
             ),
             "complex_visual_tables_always_rendered": True,
             "complexity_signals": [
@@ -2378,10 +2499,17 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
                 "vector-dependent stage"
             ),
             "header_footer_text_policy": (
-                "preserve native header text, chapter labels, footer text, "
-                "and page numbers unless header text retention is explicitly "
-                "enabled for duplicate header output"
+                "exclude text lines inside confirmed repeating header/footer bands"
+                if run_strip_header_footer_text
+                else (
+                    "preserve native header text, chapter labels, footer text, "
+                    "and page numbers unless header text retention is explicitly "
+                    "enabled for duplicate header output"
+                )
             ),
+            "strip_header_footer_text": run_strip_header_footer_text,
+            "emit_page_notes": run_emit_page_notes,
+            "reflow_paragraphs": run_reflow_paragraphs,
             "text_content_used_for_matching": False,
             "footer_composite_drawing_policy": {
                 "enabled": True,
@@ -2694,6 +2822,7 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
         "embedded_images_per_page": dict(
             sorted(page_counts.items())
         ),
+        "triage_summary": triage_manifest["summary"],
         "timing_seconds": {
             "table_detection_total": round(
                 run_metrics.table_detection_seconds,
@@ -2767,10 +2896,13 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
             ),
             "end_to_end": round(end_to_end_seconds, 6),
         },
+        "workers": run_workers,
     }
     parse_result.summary = summary
 
     artifact_emitter.write_parse_result_markdown(parse_result)
+    if run_emit_triage_manifest or run_debug_output:
+        artifact_emitter.write_parse_result_triage_manifest(parse_result)
 
     if not run_debug_output:
         print(
@@ -2858,6 +2990,7 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
         visual_regions=visual_regions_output,
         formula_regions=formula_regions_output,
         detector_claims=detector_claims_output,
+        triage_manifest=triage_manifest,
     )
     parse_result.document_ir = document_ir
     artifact_emitter.write_parse_result_debug_json(
@@ -2889,7 +3022,7 @@ from nativePDF_structurer.page_reflow import build_reflowed_page_text, append_re
 from nativePDF_structurer.rule_geometry import build_axis_geometry_index, build_logical_horizontal_rules
 from nativePDF_structurer.rule_preclassification import detect_preclassified_rule_bands, build_preclassified_text_separator_outputs
 from nativePDF_structurer.debug_reports import write_logical_horizontal_rule_report, write_visual_region_report, write_claim_conflict_report, write_formula_region_report, write_source_image_report, serialize_header_footer_templates, write_header_footer_report, write_heading_detection_report, write_figure_caption_report, render_gaptree_debug_image, write_gaptree_report
-from nativePDF_structurer.table_output import emit_table_candidate
+from nativePDF_structurer.table_output import emit_table_candidate, materialize_surviving_table_artifacts
 from nativePDF_structurer.table_output import padded_table_candidate_clip, save_rotated_table_image, table_to_markdown, write_table_csv
 from nativePDF_structurer.header_footer import build_header_footer_templates, detect_page_header_footer_bands, extract_header_text_for_markdown, filter_confirmed_header_footer_drawings
 from nativePDF_structurer.formula_regions import MATH_FONT_HINTS, process_page_formula_regions
@@ -2904,6 +3037,7 @@ from nativePDF_structurer.layout_geometry import attach_empty_adjacent_rule_band
 from nativePDF_structurer.visual_processing import annotate_inventory_labels, apply_stage_e_f_to_visual_outputs, apply_stage_e_to_source_outputs, drawing_is_filled_horizontal_bar, drawing_is_long_horizontal_single_line, process_page_source_images, process_page_visual_regions, render_preclassified_rule_band_visuals
 from nativePDF_structurer.page_finalize import finalize_page_context
 from nativePDF_structurer.run_state import DocumentRunMetrics, DocumentRunState
+from nativePDF_structurer.triage import build_triage_manifest
 
 def environment_boolean(name: str, default: bool) -> bool:
     """从环境变量读取布尔开关。"""
@@ -2931,46 +3065,116 @@ def reset_output_dir(path: Path) -> None:
 
     path.mkdir(parents=True, exist_ok=True)
 
-def _apply_parse_run_context(context: ParseRunContext) -> None:
-    """Apply a public run context to the module-level execution settings.
+@dataclass(frozen=True)
+class _EffectiveRunSettings:
+    """Immutable per-run settings resolved without mutating module globals."""
 
-    将 ``RunConfig`` 中公开的配置集中映射为本次运行设置。该函数不访问PDF，
-    也不产生文件系统副作用；未暴露给CLI的算法常量继续使用模块默认值。
+    source_pdf: Path
+    output_dir: Path
+    page_numbers: tuple[int, ...]
+    debug_output: bool
+    emit_triage_manifest: bool
+    strip_header_footer_text: bool
+    include_page_number_in_title: bool
+    emit_page_notes: bool
+    reflow_paragraphs: bool
+    enable_heading_detection: bool
+    enable_font_heading_inference: bool
+    enable_table_header_detection: bool
+    keep_header_text: bool
+    enable_formula_detection: bool
+    formula_output_mode: str
+    enable_pdf_outline_heading_assignment: bool
+    force_pure_text_table_to_markdown: bool
+    workers: int = 1
+
+
+def _resolve_run_settings(
+    context: ParseRunContext | None,
+) -> _EffectiveRunSettings:
+    """Resolve immutable per-run settings from ``context`` or module defaults.
+
+    将 ``ParseRunContext`` 或模块默认值解析为只读运行配置，不再写模块级
+    ``global`` 变量，支持可重入与多进程并行执行。
     """
 
-    global DEBUG_OUTPUT
-    global SOURCE_PDF
-    global OUTPUT_DIR
-    global TEST_PAGE_NUMBERS
-    global ENABLE_HEADING_DETECTION
-    global ENABLE_FONT_HEADING_INFERENCE
-    global ENABLE_TABLE_HEADER_DETECTION
-    global KEEP_HEADER_TEXT_IN_MARKDOWN
-    global ENABLE_FORMULA_DETECTION
-    global FORMULA_OUTPUT_MODE
-    global ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT
-    global FORCE_PURE_TEXT_TABLE_TO_MARKDOWN
+    if context is not None:
+        config = context.config
+        return _EffectiveRunSettings(
+            source_pdf=config.source_pdf,
+            output_dir=config.output_dir,
+            page_numbers=context.page_numbers,
+            debug_output=config.debug_output,
+            emit_triage_manifest=config.emit_triage_manifest,
+            strip_header_footer_text=config.strip_header_footer_text,
+            include_page_number_in_title=config.include_page_number_in_title,
+            emit_page_notes=config.emit_page_notes,
+            reflow_paragraphs=config.reflow_paragraphs,
+            enable_heading_detection=config.enable_heading_detection,
+            enable_font_heading_inference=config.enable_font_heading_inference,
+            enable_table_header_detection=config.enable_table_header_detection,
+            keep_header_text=config.keep_header_text,
+            enable_formula_detection=config.enable_formula_detection,
+            formula_output_mode=config.formula_output_mode,
+            enable_pdf_outline_heading_assignment=(
+                config.enable_pdf_outline_heading_assignment
+            ),
+            force_pure_text_table_to_markdown=(
+                config.force_pure_text_table_to_markdown
+            ),
+            workers=config.workers,
+        )
 
-    config = context.config
-    DEBUG_OUTPUT = config.debug_output
-    SOURCE_PDF = config.source_pdf
-    OUTPUT_DIR = config.output_dir
-    TEST_PAGE_NUMBERS = context.page_numbers
-    ENABLE_HEADING_DETECTION = config.enable_heading_detection
-    ENABLE_FONT_HEADING_INFERENCE = config.enable_font_heading_inference
-    ENABLE_TABLE_HEADER_DETECTION = config.enable_table_header_detection
-    KEEP_HEADER_TEXT_IN_MARKDOWN = config.keep_header_text
-    ENABLE_FORMULA_DETECTION = config.enable_formula_detection
-    FORMULA_OUTPUT_MODE = config.formula_output_mode
-    ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT = (
-        config.enable_pdf_outline_heading_assignment
-    )
-    FORCE_PURE_TEXT_TABLE_TO_MARKDOWN = (
-        config.force_pure_text_table_to_markdown
+    return _EffectiveRunSettings(
+        source_pdf=SOURCE_PDF,
+        output_dir=OUTPUT_DIR,
+        page_numbers=TEST_PAGE_NUMBERS,
+        debug_output=DEBUG_OUTPUT,
+        emit_triage_manifest=EMIT_TRIAGE_MANIFEST,
+        strip_header_footer_text=STRIP_HEADER_FOOTER_TEXT,
+        include_page_number_in_title=INCLUDE_PAGE_NUMBER_IN_TITLE,
+        emit_page_notes=EMIT_PAGE_NOTES,
+        reflow_paragraphs=REFLOW_PARAGRAPHS,
+        enable_heading_detection=ENABLE_HEADING_DETECTION,
+        enable_font_heading_inference=ENABLE_FONT_HEADING_INFERENCE,
+        enable_table_header_detection=ENABLE_TABLE_HEADER_DETECTION,
+        keep_header_text=KEEP_HEADER_TEXT_IN_MARKDOWN,
+        enable_formula_detection=ENABLE_FORMULA_DETECTION,
+        formula_output_mode=FORMULA_OUTPUT_MODE,
+        enable_pdf_outline_heading_assignment=(
+            ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT
+        ),
+        force_pure_text_table_to_markdown=FORCE_PURE_TEXT_TABLE_TO_MARKDOWN,
+        workers=1,
     )
 
 DEBUG_OUTPUT = environment_boolean(
     "PYMUPDF_DEBUG_OUTPUT",
+    False,
+)
+
+EMIT_TRIAGE_MANIFEST = environment_boolean(
+    "PYMUPDF_EMIT_TRIAGE_MANIFEST",
+    True,
+)
+
+STRIP_HEADER_FOOTER_TEXT = environment_boolean(
+    "PYMUPDF_STRIP_HEADER_FOOTER_TEXT",
+    True,
+)
+
+INCLUDE_PAGE_NUMBER_IN_TITLE = environment_boolean(
+    "PYMUPDF_INCLUDE_PAGE_NUMBER_IN_TITLE",
+    True,
+)
+
+EMIT_PAGE_NOTES = environment_boolean(
+    "PYMUPDF_EMIT_PAGE_NOTES",
+    True,
+)
+
+REFLOW_PARAGRAPHS = environment_boolean(
+    "PYMUPDF_REFLOW_PARAGRAPHS",
     False,
 )
 
@@ -3205,6 +3409,371 @@ unique_rule_positions = partial(
     tolerance=FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS,
 )
 
+def _build_page_pipeline_dependencies(
+    *,
+    settings: _EffectiveRunSettings,
+    document_run_state: DocumentRunState,
+) -> PagePipelineDependencies:
+    """Build frozen page-pipeline dependencies for one process/document run."""
+
+    run_metrics = document_run_state.metrics
+    output_layout = document_run_state.output_layout
+    table_markdown_formatter = partial(
+        table_to_markdown,
+        detect_header=settings.enable_table_header_detection,
+    )
+
+    table_pipeline_dependencies = TablePipelineDependencies(
+        metrics=run_metrics,
+        tables_dir=output_layout.tables,
+        cluster_table_drawing_budget=CLUSTER_TABLE_DRAWING_BUDGET,
+        fallback_table_max_vertical_break_points=(
+            FALLBACK_TABLE_MAX_VERTICAL_BREAK_POINTS
+        ),
+        fallback_table_min_horizontal_rules=(
+            FALLBACK_TABLE_MIN_HORIZONTAL_RULES
+        ),
+        fallback_table_min_populated_columns=(
+            FALLBACK_TABLE_MIN_POPULATED_COLUMNS
+        ),
+        fallback_table_min_populated_rows=(
+            FALLBACK_TABLE_MIN_POPULATED_ROWS
+        ),
+        fallback_table_min_vertical_coverage_ratio=(
+            FALLBACK_TABLE_MIN_VERTICAL_COVERAGE_RATIO
+        ),
+        fallback_table_min_vertical_segment_points=(
+            FALLBACK_TABLE_MIN_VERTICAL_SEGMENT_POINTS
+        ),
+        fallback_table_native_expansion_area_ratio=(
+            FALLBACK_TABLE_NATIVE_EXPANSION_AREA_RATIO
+        ),
+        fallback_table_native_replacement_overlap_ratio=(
+            FALLBACK_TABLE_NATIVE_REPLACEMENT_OVERLAP_RATIO
+        ),
+        fallback_table_rule_alignment_tolerance_points=(
+            FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS
+        ),
+        logical_horizontal_rule_coordinate_decimal_places=(
+            LOGICAL_HORIZONTAL_RULE_COORDINATE_DECIMAL_PLACES
+        ),
+        max_small_table_cells=MAX_SMALL_TABLE_CELLS,
+        min_direction_text_chars=MIN_DIRECTION_TEXT_CHARS,
+        rotation_dominance_threshold=ROTATION_DOMINANCE_THRESHOLD,
+        math_font_hints=tuple(MATH_FONT_HINTS),
+        drawing_axis_rule=drawing_axis_rule,
+        table_precluster_dependencies=TablePreclusterDependencies(
+            mask_pixels_per_point=VISUAL_MASK_PIXELS_PER_POINT,
+            close_gap_points=CLUSTER_TABLE_CLOSE_GAP_POINTS,
+            attach_margin_points=CLUSTER_TABLE_ATTACH_MARGIN_POINTS,
+            drawing_overlap_ratio=CLUSTER_TABLE_DRAWING_OVERLAP_RATIO,
+            max_background_area_page_ratio=(
+                MAX_BACKGROUND_AREA_PAGE_RATIO
+            ),
+            drawing_is_filled_horizontal_bar=(
+                drawing_is_filled_horizontal_bar
+            ),
+            drawing_is_long_horizontal_single_line=(
+                drawing_is_long_horizontal_single_line
+            ),
+        ),
+        table_structure_dependencies=TableStructureDependencies(
+            alignment_tolerance_points=(
+                FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS
+            ),
+            skeleton_horizontal_gap_points=(
+                TABLE_SKELETON_HORIZONTAL_GAP_POINTS
+            ),
+            drawing_axis_rule=drawing_axis_rule,
+        ),
+        group_horizontal_rules_by_span=group_horizontal_rules_by_span,
+        merge_collinear_vertical_rules=merge_collinear_vertical_rules,
+        meaningful_overlap=meaningful_overlap,
+        rect_is_mostly_inside_any=rect_is_mostly_inside_any,
+        attach_empty_adjacent_rule_bands_to_tables=(
+            attach_empty_adjacent_rule_bands_to_tables
+        ),
+    )
+
+    cross_detector_ownership_dependencies = (
+        CrossDetectorOwnershipDependencies(
+            ownership_overlap_threshold=(
+                TABLE_VISUAL_OWNERSHIP_OVERLAP_RATIO
+            ),
+            source_cluster_explanation_ratio=(
+                TABLE_VISUAL_SOURCE_CLUSTER_EXPLANATION_RATIO
+            ),
+            object_peer_overlap_ratio=OBJECT_PEER_OVERLAP_RATIO,
+            table_image_dpi=TABLE_IMAGE_DPI,
+            rect_is_mostly_inside_any=rect_is_mostly_inside_any,
+            emit_table_candidate=emit_table_candidate,
+            write_table_csv=write_table_csv,
+            table_to_markdown=table_markdown_formatter,
+            padded_table_candidate_clip=padded_table_candidate_clip,
+            save_rotated_table_image=save_rotated_table_image,
+        )
+    )
+
+    page_stage_adapter_dependencies = PageStageAdapterDependencies(
+        ENABLE_FONT_HEADING_INFERENCE=settings.enable_font_heading_inference,
+        ENABLE_HEADING_DETECTION=settings.enable_heading_detection,
+        ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT=(
+            settings.enable_pdf_outline_heading_assignment
+        ),
+        FALLBACK_TABLE_MAX_RULE_THICKNESS_POINTS=FALLBACK_TABLE_MAX_RULE_THICKNESS_POINTS,
+        FALLBACK_TABLE_MIN_HORIZONTAL_LENGTH_PAGE_RATIO=FALLBACK_TABLE_MIN_HORIZONTAL_LENGTH_PAGE_RATIO,
+        FALLBACK_TABLE_MIN_VERTICAL_COVERAGE_RATIO=FALLBACK_TABLE_MIN_VERTICAL_COVERAGE_RATIO,
+        FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS=FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS,
+        FIGURE_CAPTION_LABEL_PATTERN=FIGURE_CAPTION_LABEL_PATTERN,
+        FIGURE_CAPTION_MAX_TEXT_CHARACTERS=FIGURE_CAPTION_MAX_TEXT_CHARACTERS,
+        FIGURE_CAPTION_MAX_VERTICAL_GAP_MULTIPLIER=FIGURE_CAPTION_MAX_VERTICAL_GAP_MULTIPLIER,
+        FIGURE_CAPTION_MAX_VERTICAL_GAP_POINTS=FIGURE_CAPTION_MAX_VERTICAL_GAP_POINTS,
+        FORMULA_IMAGE_DPI=FORMULA_IMAGE_DPI,
+        FORMULA_MIN_UNNUMBERED_WIDTH_PAGE_RATIO=FORMULA_MIN_UNNUMBERED_WIDTH_PAGE_RATIO,
+        FORMULA_PADDING_POINTS=FORMULA_PADDING_POINTS,
+        FORMULA_OUTPUT_MODE=settings.formula_output_mode,
+        GAPTREE_DEBUG_DPI=GAPTREE_DEBUG_DPI,
+        HEADER_FOOTER_BAND_PADDING_POINTS=HEADER_FOOTER_BAND_PADDING_POINTS,
+        HEADER_FOOTER_CANDIDATE_COUNT=HEADER_FOOTER_CANDIDATE_COUNT,
+        HEADER_FOOTER_DETECT_FOOTER=HEADER_FOOTER_DETECT_FOOTER,
+        HEADER_FOOTER_EDGE_PAGE_RATIO_BY_EDGE=HEADER_FOOTER_EDGE_PAGE_RATIO_BY_EDGE,
+        HEADER_FOOTER_EDGE_TOLERANCE_POINTS=HEADER_FOOTER_EDGE_TOLERANCE_POINTS,
+        HEADER_FOOTER_HEIGHT_TOLERANCE_POINTS=HEADER_FOOTER_HEIGHT_TOLERANCE_POINTS,
+        HEADER_FOOTER_MIN_MATCHED_OBJECTS_BY_EDGE=HEADER_FOOTER_MIN_MATCHED_OBJECTS_BY_EDGE,
+        HEADER_FOOTER_X_TOLERANCE_POINTS=HEADER_FOOTER_X_TOLERANCE_POINTS,
+        HEADER_TEXT_OVERLAP_THRESHOLD=HEADER_TEXT_OVERLAP_THRESHOLD,
+        HEADING_CANDIDATE_MAX_BLOCK_LINE_COUNT=HEADING_CANDIDATE_MAX_BLOCK_LINE_COUNT,
+        HEADING_FONT_SIZE_CLUSTER_TOLERANCE_POINTS=HEADING_FONT_SIZE_CLUSTER_TOLERANCE_POINTS,
+        HEADING_LOCAL_BODY_CLUSTER_WEIGHT_RATIO=HEADING_LOCAL_BODY_CLUSTER_WEIGHT_RATIO,
+        HEADING_LOCAL_BODY_MIN_CLUSTER_CHARACTERS=HEADING_LOCAL_BODY_MIN_CLUSTER_CHARACTERS,
+        HEADING_LOCAL_BODY_MIN_SIZE_DELTA_POINTS=HEADING_LOCAL_BODY_MIN_SIZE_DELTA_POINTS,
+        HEADING_LOCAL_BODY_MIN_VISIBLE_CHARACTERS=HEADING_LOCAL_BODY_MIN_VISIBLE_CHARACTERS,
+        HEADING_MAX_MARKDOWN_LEVEL=HEADING_MAX_MARKDOWN_LEVEL,
+        HEADING_MAX_TEXT_CHARACTERS=HEADING_MAX_TEXT_CHARACTERS,
+        HEADING_OUTLINE_SHARED_TARGET_TOLERANCE_POINTS=HEADING_OUTLINE_SHARED_TARGET_TOLERANCE_POINTS,
+        HEADING_OUTLINE_TARGET_MAX_VERTICAL_DISTANCE_POINTS=HEADING_OUTLINE_TARGET_MAX_VERTICAL_DISTANCE_POINTS,
+        HEADING_OUTLINE_TARGET_MAX_X_DISTANCE_PAGE_RATIO=HEADING_OUTLINE_TARGET_MAX_X_DISTANCE_PAGE_RATIO,
+        HEADING_SAME_BODY_MIN_BOLD_CHARACTER_RATIO=HEADING_SAME_BODY_MIN_BOLD_CHARACTER_RATIO,
+        HEADING_SAME_BODY_REQUIRES_BOLD=HEADING_SAME_BODY_REQUIRES_BOLD,
+        LOGICAL_HORIZONTAL_RULE_COORDINATE_DECIMAL_PLACES=LOGICAL_HORIZONTAL_RULE_COORDINATE_DECIMAL_PLACES,
+        MAX_BACKGROUND_AREA_PAGE_RATIO=MAX_BACKGROUND_AREA_PAGE_RATIO,
+        MIN_IMAGE_AREA_POINTS_SQUARED=MIN_IMAGE_AREA_POINTS_SQUARED,
+        PRECLASSIFIED_RULE_BAND_MIN_X_OVERLAP_RATIO=PRECLASSIFIED_RULE_BAND_MIN_X_OVERLAP_RATIO,
+        PRECLASSIFIED_RULE_BAND_VECTOR_CONNECTION_TOLERANCE_POINTS=PRECLASSIFIED_RULE_BAND_VECTOR_CONNECTION_TOLERANCE_POINTS,
+        TABLE_IMAGE_DPI=TABLE_IMAGE_DPI,
+        VISUAL_REGION_TEXT_OWNERSHIP_OVERLAP_RATIO=VISUAL_REGION_TEXT_OWNERSHIP_OVERLAP_RATIO,
+        annotate_heading_levels=annotate_heading_levels,
+        annotate_inventory_labels=annotate_inventory_labels,
+        append_reflowed_text_to_markdown=append_reflowed_text_to_markdown,
+        apply_claim_resolution_to_outputs=apply_claim_resolution_to_outputs,
+        apply_stage_e_f_to_visual_outputs=apply_stage_e_f_to_visual_outputs,
+        apply_stage_e_to_source_outputs=apply_stage_e_to_source_outputs,
+        build_axis_geometry_index=build_axis_geometry_index,
+        build_logical_horizontal_rules=build_logical_horizontal_rules,
+        build_page_inventory=build_page_inventory,
+        build_preclassified_text_separator_outputs=build_preclassified_text_separator_outputs,
+        build_reflowed_page_text=build_reflowed_page_text,
+        build_stage_f_text_ownership_preview=build_stage_f_text_ownership_preview,
+        build_table_visual_composite_output_groups=build_table_visual_composite_output_groups,
+        classify_figure_caption_roles=classify_figure_caption_roles,
+        create_claim_manifest=create_claim_manifest,
+        cross_detector_ownership_dependencies=cross_detector_ownership_dependencies,
+        detect_page_header_footer_bands=detect_page_header_footer_bands,
+        detect_preclassified_rule_bands=detect_preclassified_rule_bands,
+        detect_text_separator_markdown_elements=detect_text_separator_markdown_elements,
+        document_run_state=document_run_state,
+        drawing_axis_rule=drawing_axis_rule,
+        drawing_content_signature=drawing_content_signature,
+        drawing_is_stroked_preclassified_horizontal_rule=drawing_is_stroked_preclassified_horizontal_rule,
+        emit_table_candidate=emit_table_candidate,
+        extract_header_text_for_markdown=extract_header_text_for_markdown,
+        extract_source_image_blocks=extract_source_image_blocks,
+        extract_text_lines=extract_text_lines,
+        filter_confirmed_header_footer_drawings=filter_confirmed_header_footer_drawings,
+        finalize_logical_horizontal_rule_audit=finalize_logical_horizontal_rule_audit,
+        finalize_table_visual_composite_output_groups=finalize_table_visual_composite_output_groups,
+        group_horizontal_rules_by_span=group_horizontal_rules_by_span,
+        horizontal_pair_has_boundary_grid_evidence=horizontal_pair_has_boundary_grid_evidence,
+        horizontal_pair_repeats_in_another_span=horizontal_pair_repeats_in_another_span,
+        image_content_signature=image_content_signature,
+        image_is_large_enough=image_is_large_enough,
+        line_is_inside_any_table=line_is_inside_any_table,
+        line_matches_running_header_layout=line_matches_running_header_layout,
+        meaningful_overlap=meaningful_overlap,
+        merge_collinear_vertical_rules=merge_collinear_vertical_rules,
+        padded_table_candidate_clip=padded_table_candidate_clip,
+        prepare_precluster_object_exclusions=prepare_precluster_object_exclusions,
+        process_page_formula_regions=process_page_formula_regions,
+        process_page_source_images=process_page_source_images,
+        process_page_visual_regions=process_page_visual_regions,
+        rect_is_mostly_inside_any=rect_is_mostly_inside_any,
+        render_gaptree_debug_image=render_gaptree_debug_image,
+        render_preclassified_rule_band_visuals=render_preclassified_rule_band_visuals,
+        resolve_table_visual_candidate_ownership=resolve_table_visual_candidate_ownership,
+        restore_inactive_composite_table_outputs=restore_inactive_composite_table_outputs,
+        rule_element_ids=rule_element_ids,
+        run_metrics=run_metrics,
+        save_rotated_table_image=save_rotated_table_image,
+        sort_elements_with_gap_tree=sort_elements_with_gap_tree,
+        unique_rule_positions=unique_rule_positions,
+        vertical_rule_connects_horizontal_pair=vertical_rule_connects_horizontal_pair,
+        STRIP_HEADER_FOOTER_TEXT=settings.strip_header_footer_text,
+        EMIT_PAGE_NOTES=settings.emit_page_notes,
+        REFLOW_PARAGRAPHS=settings.reflow_paragraphs,
+        DEBUG_OUTPUT=settings.debug_output,
+        ENABLE_TABLE_HEADER_DETECTION=settings.enable_table_header_detection,
+        DEFER_ARTIFACT_WRITES=True,
+        materialize_surviving_table_artifacts=materialize_surviving_table_artifacts,
+        table_to_markdown=table_to_markdown,
+        write_table_csv=write_table_csv,
+    )
+
+    return PagePipelineDependencies(
+        document_run_state=document_run_state,
+        table_pipeline_dependencies=table_pipeline_dependencies,
+        initialize_page_context=partial(
+            initialize_page_context,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        process_page_header_footer=partial(
+            process_page_header_footer,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        prepare_page_geometry=partial(
+            prepare_page_geometry,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        prepare_page_rule_bands=partial(
+            prepare_page_rule_bands,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        detect_page_tables=detect_page_tables,
+        build_page_table_candidates=build_page_table_candidates,
+        finalize_page_table_candidates=finalize_page_table_candidates,
+        prepare_page_visual_protection=partial(
+            prepare_page_visual_protection,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        detect_page_visual_regions=partial(
+            detect_page_visual_regions,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        propose_page_output_candidates=partial(
+            propose_page_output_candidates,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        detect_page_source_images=partial(
+            detect_page_source_images,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        resolve_page_claims=partial(
+            resolve_page_claims,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        apply_page_boundary_ownership=partial(
+            apply_page_boundary_ownership,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        process_page_semantics=partial(
+            process_page_semantics,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        process_page_reading_order=partial(
+            process_page_reading_order,
+            dependencies=page_stage_adapter_dependencies,
+        ),
+        finalize_page_context=partial(
+            finalize_page_context,
+            output_dir=output_layout.root,
+        ),
+        format_markdown_pdf_page_title=partial(
+            format_markdown_pdf_page_title,
+            include_page_number=settings.include_page_number_in_title,
+        ),
+        keep_header_text=settings.keep_header_text,
+        formula_detection_enabled=settings.enable_formula_detection,
+        debug_output_enabled=settings.debug_output,
+        force_pure_text_table_to_markdown=(
+            settings.force_pure_text_table_to_markdown
+        ),
+    )
+
+
+def _process_page_chunk_worker(
+    payload: dict[str, Any],
+) -> tuple[ParseResult, DocumentRunMetrics]:
+    """Process one contiguous page slice in a worker process."""
+
+    settings: _EffectiveRunSettings = payload["settings"]
+    output_layout = payload["output_layout"]
+    page_indices: list[int] = payload["page_indices"]
+    worker_metrics = DocumentRunMetrics()
+    worker_result = ParseResult()
+    document = fitz.open(settings.source_pdf)
+    document_run_state = DocumentRunState(
+        document=document,
+        output_layout=output_layout,
+        source_page_count=payload["source_page_count"],
+        page_indices=page_indices,
+        drawings_cache={},
+        header_footer_templates=payload["header_footer_templates"],
+        outline_heading_index=payload["outline_heading_index"],
+        outline_page_name_index=payload["outline_page_name_index"],
+        typography_profile=payload["typography_profile"],
+        metrics=worker_metrics,
+    )
+    pipeline_page_dependencies = _build_page_pipeline_dependencies(
+        settings=settings,
+        document_run_state=document_run_state,
+    )
+    process_document_pages(
+        dependencies=DocumentPipelineDependencies(
+            document_run_state=document_run_state,
+            parse_result=worker_result,
+            page_pipeline_dependencies=pipeline_page_dependencies,
+            process_page=process_page,
+            commit_page_context=commit_page_context,
+            validate_page_contracts=settings.debug_output,
+        )
+    )
+    return worker_result, worker_metrics
+
+
+def _merge_worker_parse_result(
+    target: ParseResult,
+    chunk: ParseResult,
+) -> None:
+    """Append one worker's ordered page outputs into the document result."""
+
+    target.markdown_sections.extend(chunk.markdown_sections)
+    target.pages.extend(chunk.pages)
+    target.tables.extend(chunk.tables)
+    target.source_images.extend(chunk.source_images)
+    target.visual_regions.extend(chunk.visual_regions)
+    target.formula_regions.extend(chunk.formula_regions)
+    target.headings.extend(chunk.headings)
+    target.figure_captions.extend(chunk.figure_captions)
+    target.header_footer_pages.extend(chunk.header_footer_pages)
+    target.inventory_audit.extend(chunk.inventory_audit)
+    target.detector_claims.extend(chunk.detector_claims)
+    target.claim_resolutions.extend(chunk.claim_resolutions)
+    target.claim_resolution_actions.extend(chunk.claim_resolution_actions)
+    target.logical_horizontal_rules.extend(chunk.logical_horizontal_rules)
+    target.composite_output_groups.extend(chunk.composite_output_groups)
+
+
+def _merge_worker_metrics(
+    target: DocumentRunMetrics,
+    chunk: DocumentRunMetrics,
+) -> None:
+    """Accumulate numeric timing and output counters from one worker."""
+
+    for metric_field in fields(DocumentRunMetrics):
+        current = getattr(target, metric_field.name)
+        delta = getattr(chunk, metric_field.name)
+        setattr(target, metric_field.name, current + delta)
+
+
 def main(context: ParseRunContext | None = None) -> ParseResult:
     """Parse the configured PDF, emit artifacts, and return ``ParseResult``.
 
@@ -3217,23 +3786,29 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
     ``ParseResult`` 统一持有Markdown、页面记录、检测结果、来源信息、摘要，
     以及调试模式下构建的结构化IR。
     """
-    if context is not None:
-        _apply_parse_run_context(context)
-    run_source_pdf = SOURCE_PDF
-    run_output_dir = OUTPUT_DIR
-    run_page_numbers = TEST_PAGE_NUMBERS
-    run_debug_output = DEBUG_OUTPUT
-    run_enable_heading_detection = ENABLE_HEADING_DETECTION
-    run_enable_font_heading_inference = ENABLE_FONT_HEADING_INFERENCE
-    run_keep_header_text = KEEP_HEADER_TEXT_IN_MARKDOWN
-    run_enable_formula_detection = ENABLE_FORMULA_DETECTION
-    run_formula_output_mode = FORMULA_OUTPUT_MODE
+    settings = _resolve_run_settings(context)
+    run_source_pdf = settings.source_pdf
+    run_output_dir = settings.output_dir
+    run_page_numbers = settings.page_numbers
+    run_debug_output = settings.debug_output
+    run_emit_triage_manifest = settings.emit_triage_manifest
+    run_strip_header_footer_text = settings.strip_header_footer_text
+    run_include_page_number_in_title = settings.include_page_number_in_title
+    run_emit_page_notes = settings.emit_page_notes
+    run_reflow_paragraphs = settings.reflow_paragraphs
+    run_enable_heading_detection = settings.enable_heading_detection
+    run_enable_font_heading_inference = settings.enable_font_heading_inference
+    run_enable_table_header_detection = settings.enable_table_header_detection
+    run_keep_header_text = settings.keep_header_text
+    run_enable_formula_detection = settings.enable_formula_detection
+    run_formula_output_mode = settings.formula_output_mode
     run_enable_pdf_outline_heading_assignment = (
-        ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT
+        settings.enable_pdf_outline_heading_assignment
     )
     run_force_pure_text_table_to_markdown = (
-        FORCE_PURE_TEXT_TABLE_TO_MARKDOWN
+        settings.force_pure_text_table_to_markdown
     )
+    run_workers = max(1, int(settings.workers))
     from nativePDF_structurer.artifacts import prepare_output_layout
     from nativePDF_structurer.emitter import ArtifactEmitter
 
@@ -3325,6 +3900,11 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
     ]
     processed_pages = len(page_indices)
 
+    selected_index_set = set(page_indices)
+    for cached_index in list(drawings_cache):
+        if cached_index not in selected_index_set:
+            drawings_cache.pop(cached_index, None)
+
     heading_profile_started = time.perf_counter()
     if (
         run_enable_heading_detection
@@ -3349,7 +3929,7 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
             build_document_typography_profile(
                 heading_profile_line_sets,
                 page_rects=heading_profile_page_rects,
-                enable_heading_detection=ENABLE_HEADING_DETECTION,
+                enable_heading_detection=run_enable_heading_detection,
                 font_size_cluster_tolerance_points=(
                     HEADING_FONT_SIZE_CLUSTER_TOLERANCE_POINTS
                 ),
@@ -3412,274 +3992,47 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
         metrics=run_metrics,
     )
 
-    table_pipeline_dependencies = TablePipelineDependencies(
-        metrics=run_metrics,
-        tables_dir=output_layout.tables,
-        cluster_table_drawing_budget=CLUSTER_TABLE_DRAWING_BUDGET,
-        fallback_table_max_vertical_break_points=(
-            FALLBACK_TABLE_MAX_VERTICAL_BREAK_POINTS
-        ),
-        fallback_table_min_horizontal_rules=(
-            FALLBACK_TABLE_MIN_HORIZONTAL_RULES
-        ),
-        fallback_table_min_populated_columns=(
-            FALLBACK_TABLE_MIN_POPULATED_COLUMNS
-        ),
-        fallback_table_min_populated_rows=(
-            FALLBACK_TABLE_MIN_POPULATED_ROWS
-        ),
-        fallback_table_min_vertical_coverage_ratio=(
-            FALLBACK_TABLE_MIN_VERTICAL_COVERAGE_RATIO
-        ),
-        fallback_table_min_vertical_segment_points=(
-            FALLBACK_TABLE_MIN_VERTICAL_SEGMENT_POINTS
-        ),
-        fallback_table_native_expansion_area_ratio=(
-            FALLBACK_TABLE_NATIVE_EXPANSION_AREA_RATIO
-        ),
-        fallback_table_native_replacement_overlap_ratio=(
-            FALLBACK_TABLE_NATIVE_REPLACEMENT_OVERLAP_RATIO
-        ),
-        fallback_table_rule_alignment_tolerance_points=(
-            FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS
-        ),
-        logical_horizontal_rule_coordinate_decimal_places=(
-            LOGICAL_HORIZONTAL_RULE_COORDINATE_DECIMAL_PLACES
-        ),
-        max_small_table_cells=MAX_SMALL_TABLE_CELLS,
-        min_direction_text_chars=MIN_DIRECTION_TEXT_CHARS,
-        rotation_dominance_threshold=ROTATION_DOMINANCE_THRESHOLD,
-        math_font_hints=tuple(MATH_FONT_HINTS),
-        drawing_axis_rule=drawing_axis_rule,
-        table_precluster_dependencies=TablePreclusterDependencies(
-            mask_pixels_per_point=VISUAL_MASK_PIXELS_PER_POINT,
-            close_gap_points=CLUSTER_TABLE_CLOSE_GAP_POINTS,
-            attach_margin_points=CLUSTER_TABLE_ATTACH_MARGIN_POINTS,
-            drawing_overlap_ratio=CLUSTER_TABLE_DRAWING_OVERLAP_RATIO,
-            max_background_area_page_ratio=(
-                MAX_BACKGROUND_AREA_PAGE_RATIO
-            ),
-            drawing_is_filled_horizontal_bar=(
-                drawing_is_filled_horizontal_bar
-            ),
-            drawing_is_long_horizontal_single_line=(
-                drawing_is_long_horizontal_single_line
-            ),
-        ),
-        table_structure_dependencies=TableStructureDependencies(
-            alignment_tolerance_points=(
-                FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS
-            ),
-            skeleton_horizontal_gap_points=(
-                TABLE_SKELETON_HORIZONTAL_GAP_POINTS
-            ),
-            drawing_axis_rule=drawing_axis_rule,
-        ),
-        group_horizontal_rules_by_span=group_horizontal_rules_by_span,
-        merge_collinear_vertical_rules=merge_collinear_vertical_rules,
-        meaningful_overlap=meaningful_overlap,
-        rect_is_mostly_inside_any=rect_is_mostly_inside_any,
-        attach_empty_adjacent_rule_bands_to_tables=(
-            attach_empty_adjacent_rule_bands_to_tables
-        ),
-    )
-
-    cross_detector_ownership_dependencies = (
-        CrossDetectorOwnershipDependencies(
-            ownership_overlap_threshold=(
-                TABLE_VISUAL_OWNERSHIP_OVERLAP_RATIO
-            ),
-            source_cluster_explanation_ratio=(
-                TABLE_VISUAL_SOURCE_CLUSTER_EXPLANATION_RATIO
-            ),
-            object_peer_overlap_ratio=OBJECT_PEER_OVERLAP_RATIO,
-            table_image_dpi=TABLE_IMAGE_DPI,
-            rect_is_mostly_inside_any=rect_is_mostly_inside_any,
-            emit_table_candidate=emit_table_candidate,
-            write_table_csv=write_table_csv,
-            table_to_markdown=table_to_markdown,
-            padded_table_candidate_clip=padded_table_candidate_clip,
-            save_rotated_table_image=save_rotated_table_image,
-        )
-    )
-
-    page_stage_adapter_dependencies = PageStageAdapterDependencies(
-        ENABLE_FONT_HEADING_INFERENCE=ENABLE_FONT_HEADING_INFERENCE,
-        ENABLE_HEADING_DETECTION=ENABLE_HEADING_DETECTION,
-        ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT=ENABLE_PDF_OUTLINE_HEADING_ASSIGNMENT,
-        FALLBACK_TABLE_MAX_RULE_THICKNESS_POINTS=FALLBACK_TABLE_MAX_RULE_THICKNESS_POINTS,
-        FALLBACK_TABLE_MIN_HORIZONTAL_LENGTH_PAGE_RATIO=FALLBACK_TABLE_MIN_HORIZONTAL_LENGTH_PAGE_RATIO,
-        FALLBACK_TABLE_MIN_VERTICAL_COVERAGE_RATIO=FALLBACK_TABLE_MIN_VERTICAL_COVERAGE_RATIO,
-        FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS=FALLBACK_TABLE_RULE_ALIGNMENT_TOLERANCE_POINTS,
-        FIGURE_CAPTION_LABEL_PATTERN=FIGURE_CAPTION_LABEL_PATTERN,
-        FIGURE_CAPTION_MAX_TEXT_CHARACTERS=FIGURE_CAPTION_MAX_TEXT_CHARACTERS,
-        FIGURE_CAPTION_MAX_VERTICAL_GAP_MULTIPLIER=FIGURE_CAPTION_MAX_VERTICAL_GAP_MULTIPLIER,
-        FIGURE_CAPTION_MAX_VERTICAL_GAP_POINTS=FIGURE_CAPTION_MAX_VERTICAL_GAP_POINTS,
-        FORMULA_IMAGE_DPI=FORMULA_IMAGE_DPI,
-        FORMULA_MIN_UNNUMBERED_WIDTH_PAGE_RATIO=FORMULA_MIN_UNNUMBERED_WIDTH_PAGE_RATIO,
-        FORMULA_PADDING_POINTS=FORMULA_PADDING_POINTS,
-        FORMULA_OUTPUT_MODE=run_formula_output_mode,
-        GAPTREE_DEBUG_DPI=GAPTREE_DEBUG_DPI,
-        HEADER_FOOTER_BAND_PADDING_POINTS=HEADER_FOOTER_BAND_PADDING_POINTS,
-        HEADER_FOOTER_CANDIDATE_COUNT=HEADER_FOOTER_CANDIDATE_COUNT,
-        HEADER_FOOTER_DETECT_FOOTER=HEADER_FOOTER_DETECT_FOOTER,
-        HEADER_FOOTER_EDGE_PAGE_RATIO_BY_EDGE=HEADER_FOOTER_EDGE_PAGE_RATIO_BY_EDGE,
-        HEADER_FOOTER_EDGE_TOLERANCE_POINTS=HEADER_FOOTER_EDGE_TOLERANCE_POINTS,
-        HEADER_FOOTER_HEIGHT_TOLERANCE_POINTS=HEADER_FOOTER_HEIGHT_TOLERANCE_POINTS,
-        HEADER_FOOTER_MIN_MATCHED_OBJECTS_BY_EDGE=HEADER_FOOTER_MIN_MATCHED_OBJECTS_BY_EDGE,
-        HEADER_FOOTER_X_TOLERANCE_POINTS=HEADER_FOOTER_X_TOLERANCE_POINTS,
-        HEADER_TEXT_OVERLAP_THRESHOLD=HEADER_TEXT_OVERLAP_THRESHOLD,
-        HEADING_CANDIDATE_MAX_BLOCK_LINE_COUNT=HEADING_CANDIDATE_MAX_BLOCK_LINE_COUNT,
-        HEADING_FONT_SIZE_CLUSTER_TOLERANCE_POINTS=HEADING_FONT_SIZE_CLUSTER_TOLERANCE_POINTS,
-        HEADING_LOCAL_BODY_CLUSTER_WEIGHT_RATIO=HEADING_LOCAL_BODY_CLUSTER_WEIGHT_RATIO,
-        HEADING_LOCAL_BODY_MIN_CLUSTER_CHARACTERS=HEADING_LOCAL_BODY_MIN_CLUSTER_CHARACTERS,
-        HEADING_LOCAL_BODY_MIN_SIZE_DELTA_POINTS=HEADING_LOCAL_BODY_MIN_SIZE_DELTA_POINTS,
-        HEADING_LOCAL_BODY_MIN_VISIBLE_CHARACTERS=HEADING_LOCAL_BODY_MIN_VISIBLE_CHARACTERS,
-        HEADING_MAX_MARKDOWN_LEVEL=HEADING_MAX_MARKDOWN_LEVEL,
-        HEADING_MAX_TEXT_CHARACTERS=HEADING_MAX_TEXT_CHARACTERS,
-        HEADING_OUTLINE_SHARED_TARGET_TOLERANCE_POINTS=HEADING_OUTLINE_SHARED_TARGET_TOLERANCE_POINTS,
-        HEADING_OUTLINE_TARGET_MAX_VERTICAL_DISTANCE_POINTS=HEADING_OUTLINE_TARGET_MAX_VERTICAL_DISTANCE_POINTS,
-        HEADING_OUTLINE_TARGET_MAX_X_DISTANCE_PAGE_RATIO=HEADING_OUTLINE_TARGET_MAX_X_DISTANCE_PAGE_RATIO,
-        HEADING_SAME_BODY_MIN_BOLD_CHARACTER_RATIO=HEADING_SAME_BODY_MIN_BOLD_CHARACTER_RATIO,
-        HEADING_SAME_BODY_REQUIRES_BOLD=HEADING_SAME_BODY_REQUIRES_BOLD,
-        LOGICAL_HORIZONTAL_RULE_COORDINATE_DECIMAL_PLACES=LOGICAL_HORIZONTAL_RULE_COORDINATE_DECIMAL_PLACES,
-        MAX_BACKGROUND_AREA_PAGE_RATIO=MAX_BACKGROUND_AREA_PAGE_RATIO,
-        MIN_IMAGE_AREA_POINTS_SQUARED=MIN_IMAGE_AREA_POINTS_SQUARED,
-        PRECLASSIFIED_RULE_BAND_MIN_X_OVERLAP_RATIO=PRECLASSIFIED_RULE_BAND_MIN_X_OVERLAP_RATIO,
-        PRECLASSIFIED_RULE_BAND_VECTOR_CONNECTION_TOLERANCE_POINTS=PRECLASSIFIED_RULE_BAND_VECTOR_CONNECTION_TOLERANCE_POINTS,
-        TABLE_IMAGE_DPI=TABLE_IMAGE_DPI,
-        VISUAL_REGION_TEXT_OWNERSHIP_OVERLAP_RATIO=VISUAL_REGION_TEXT_OWNERSHIP_OVERLAP_RATIO,
-        annotate_heading_levels=annotate_heading_levels,
-        annotate_inventory_labels=annotate_inventory_labels,
-        append_reflowed_text_to_markdown=append_reflowed_text_to_markdown,
-        apply_claim_resolution_to_outputs=apply_claim_resolution_to_outputs,
-        apply_stage_e_f_to_visual_outputs=apply_stage_e_f_to_visual_outputs,
-        apply_stage_e_to_source_outputs=apply_stage_e_to_source_outputs,
-        build_axis_geometry_index=build_axis_geometry_index,
-        build_logical_horizontal_rules=build_logical_horizontal_rules,
-        build_page_inventory=build_page_inventory,
-        build_preclassified_text_separator_outputs=build_preclassified_text_separator_outputs,
-        build_reflowed_page_text=build_reflowed_page_text,
-        build_stage_f_text_ownership_preview=build_stage_f_text_ownership_preview,
-        build_table_visual_composite_output_groups=build_table_visual_composite_output_groups,
-        classify_figure_caption_roles=classify_figure_caption_roles,
-        create_claim_manifest=create_claim_manifest,
-        cross_detector_ownership_dependencies=cross_detector_ownership_dependencies,
-        detect_page_header_footer_bands=detect_page_header_footer_bands,
-        detect_preclassified_rule_bands=detect_preclassified_rule_bands,
-        detect_text_separator_markdown_elements=detect_text_separator_markdown_elements,
-        document_run_state=document_run_state,
-        drawing_axis_rule=drawing_axis_rule,
-        drawing_content_signature=drawing_content_signature,
-        drawing_is_stroked_preclassified_horizontal_rule=drawing_is_stroked_preclassified_horizontal_rule,
-        emit_table_candidate=emit_table_candidate,
-        extract_header_text_for_markdown=extract_header_text_for_markdown,
-        extract_source_image_blocks=extract_source_image_blocks,
-        extract_text_lines=extract_text_lines,
-        filter_confirmed_header_footer_drawings=filter_confirmed_header_footer_drawings,
-        finalize_logical_horizontal_rule_audit=finalize_logical_horizontal_rule_audit,
-        finalize_table_visual_composite_output_groups=finalize_table_visual_composite_output_groups,
-        group_horizontal_rules_by_span=group_horizontal_rules_by_span,
-        horizontal_pair_has_boundary_grid_evidence=horizontal_pair_has_boundary_grid_evidence,
-        horizontal_pair_repeats_in_another_span=horizontal_pair_repeats_in_another_span,
-        image_content_signature=image_content_signature,
-        image_is_large_enough=image_is_large_enough,
-        line_is_inside_any_table=line_is_inside_any_table,
-        line_matches_running_header_layout=line_matches_running_header_layout,
-        meaningful_overlap=meaningful_overlap,
-        merge_collinear_vertical_rules=merge_collinear_vertical_rules,
-        padded_table_candidate_clip=padded_table_candidate_clip,
-        prepare_precluster_object_exclusions=prepare_precluster_object_exclusions,
-        process_page_formula_regions=process_page_formula_regions,
-        process_page_source_images=process_page_source_images,
-        process_page_visual_regions=process_page_visual_regions,
-        rect_is_mostly_inside_any=rect_is_mostly_inside_any,
-        render_gaptree_debug_image=render_gaptree_debug_image,
-        render_preclassified_rule_band_visuals=render_preclassified_rule_band_visuals,
-        resolve_table_visual_candidate_ownership=resolve_table_visual_candidate_ownership,
-        restore_inactive_composite_table_outputs=restore_inactive_composite_table_outputs,
-        rule_element_ids=rule_element_ids,
-        run_metrics=run_metrics,
-        save_rotated_table_image=save_rotated_table_image,
-        sort_elements_with_gap_tree=sort_elements_with_gap_tree,
-        unique_rule_positions=unique_rule_positions,
-        vertical_rule_connects_horizontal_pair=vertical_rule_connects_horizontal_pair,
-    )
-
-    pipeline_page_dependencies = PagePipelineDependencies(
-        document_run_state=document_run_state,
-        table_pipeline_dependencies=table_pipeline_dependencies,
-        initialize_page_context=partial(
-            initialize_page_context,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        process_page_header_footer=partial(
-            process_page_header_footer,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        prepare_page_geometry=partial(
-            prepare_page_geometry,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        prepare_page_rule_bands=partial(
-            prepare_page_rule_bands,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        detect_page_tables=detect_page_tables,
-        build_page_table_candidates=build_page_table_candidates,
-        finalize_page_table_candidates=finalize_page_table_candidates,
-        prepare_page_visual_protection=partial(
-            prepare_page_visual_protection,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        detect_page_visual_regions=partial(
-            detect_page_visual_regions,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        propose_page_output_candidates=partial(
-            propose_page_output_candidates,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        detect_page_source_images=partial(
-            detect_page_source_images,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        resolve_page_claims=partial(
-            resolve_page_claims,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        apply_page_boundary_ownership=partial(
-            apply_page_boundary_ownership,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        process_page_semantics=partial(
-            process_page_semantics,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        process_page_reading_order=partial(
-            process_page_reading_order,
-            dependencies=page_stage_adapter_dependencies,
-        ),
-        finalize_page_context=finalize_page_context,
-        format_markdown_pdf_page_title=format_markdown_pdf_page_title,
-        keep_header_text=run_keep_header_text,
-        formula_detection_enabled=run_enable_formula_detection,
-        debug_output_enabled=run_debug_output,
-        force_pure_text_table_to_markdown=(
-            run_force_pure_text_table_to_markdown
-        ),
-    )
-
-    process_document_pages(
-        dependencies=DocumentPipelineDependencies(
+    if run_workers > 1 and len(page_indices) > 1:
+        drawings_cache.clear()
+        document.close()
+        worker_count = min(run_workers, len(page_indices))
+        chunk_size = max(1, min(4, len(page_indices) // worker_count))
+        chunk_payloads = [
+            {
+                "settings": settings,
+                "output_layout": output_layout,
+                "source_page_count": source_page_count,
+                "page_indices": page_indices[offset : offset + chunk_size],
+                "header_footer_templates": header_footer_templates,
+                "outline_heading_index": document_outline_heading_index,
+                "outline_page_name_index": document_outline_page_name_index,
+                "typography_profile": document_typography_profile,
+            }
+            for offset in range(0, len(page_indices), chunk_size)
+        ]
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            for chunk_result, chunk_metrics in executor.map(
+                _process_page_chunk_worker,
+                chunk_payloads,
+            ):
+                _merge_worker_parse_result(parse_result, chunk_result)
+                _merge_worker_metrics(run_metrics, chunk_metrics)
+    else:
+        pipeline_page_dependencies = _build_page_pipeline_dependencies(
+            settings=settings,
             document_run_state=document_run_state,
-            parse_result=parse_result,
-            page_pipeline_dependencies=pipeline_page_dependencies,
-            process_page=process_page,
-            commit_page_context=commit_page_context,
-            validate_page_contracts=run_debug_output,
         )
-    )
+        process_document_pages(
+            dependencies=DocumentPipelineDependencies(
+                document_run_state=document_run_state,
+                parse_result=parse_result,
+                page_pipeline_dependencies=pipeline_page_dependencies,
+                process_page=process_page,
+                commit_page_context=commit_page_context,
+                validate_page_contracts=run_debug_output,
+            )
+        )
+        drawings_cache.clear()
 
     return finalize_document_run(
         dependencies=DocumentFinalizeDependencies(
@@ -3749,6 +4102,13 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
             parse_result=parse_result,
             processed_pages=processed_pages,
             run_debug_output=run_debug_output,
+            run_emit_triage_manifest=run_emit_triage_manifest,
+            run_strip_header_footer_text=run_strip_header_footer_text,
+            run_include_page_number_in_title=run_include_page_number_in_title,
+            run_emit_page_notes=run_emit_page_notes,
+            run_reflow_paragraphs=run_reflow_paragraphs,
+            run_enable_table_header_detection=run_enable_table_header_detection,
+            run_workers=run_workers,
             run_enable_font_heading_inference=run_enable_font_heading_inference,
             run_enable_formula_detection=run_enable_formula_detection,
             run_formula_output_mode=run_formula_output_mode,

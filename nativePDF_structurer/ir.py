@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-IR_SCHEMA_VERSION = "0.1"
+IR_SCHEMA_VERSION = "0.2"
 
 
 def _bbox(value: Any) -> list[float] | None:
@@ -66,11 +66,14 @@ def _asset_record(
     *,
     kind: str,
     output_dir: Path,
+    triage_by_item_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Convert one image/table/formula record to a stable asset entry."""
 
     claim_id = record.get("claim_id") or record.get("output_element_id")
-    return {
+    if claim_id is None and kind == "formula" and record.get("formula_number") is not None:
+        claim_id = f"page#{record.get('page_number')}:formula#{record.get('formula_number')}"
+    asset = {
         "asset_id": claim_id,
         "kind": kind,
         "page_number": record.get("page_number"),
@@ -98,6 +101,9 @@ def _asset_record(
             or []
         ),
     }
+    if triage_by_item_id and claim_id in triage_by_item_id:
+        asset["triage"] = triage_by_item_id[claim_id]
+    return asset
 
 
 def _layout_record(page: dict[str, Any]) -> dict[str, Any]:
@@ -209,6 +215,7 @@ def build_document_ir(
     visual_regions: Iterable[dict[str, Any]],
     formula_regions: Iterable[dict[str, Any]],
     detector_claims: Iterable[dict[str, Any]],
+    triage_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create the stable IR document emitted in debug mode."""
 
@@ -219,20 +226,54 @@ def build_document_ir(
     formula_records = list(formula_regions)
     claim_records = list(detector_claims)
 
+    triage_pages_by_number: dict[int, dict[str, Any]] = {}
+    triage_by_item_id: dict[str, dict[str, Any]] = {}
+    triage_summary: dict[str, Any] | None = None
+    if triage_manifest:
+        triage_summary = triage_manifest.get("summary")
+        for page_triage in triage_manifest.get("pages") or []:
+            page_number = page_triage.get("page_number")
+            if page_number is not None:
+                triage_pages_by_number[page_number] = page_triage
+        for item in triage_manifest.get("items") or []:
+            item_id = item.get("item_id")
+            if item_id is not None:
+                triage_by_item_id[item_id] = item
+
     assets = [
-        _asset_record(record, kind="table", output_dir=output_dir)
+        _asset_record(
+            record,
+            kind="table",
+            output_dir=output_dir,
+            triage_by_item_id=triage_by_item_id,
+        )
         for record in table_records
     ]
     assets.extend(
-        _asset_record(record, kind="source_image", output_dir=output_dir)
+        _asset_record(
+            record,
+            kind="source_image",
+            output_dir=output_dir,
+            triage_by_item_id=triage_by_item_id,
+        )
         for record in source_image_records
     )
     assets.extend(
-        _asset_record(record, kind="visual_region", output_dir=output_dir)
+        _asset_record(
+            record,
+            kind="visual_region",
+            output_dir=output_dir,
+            triage_by_item_id=triage_by_item_id,
+        )
         for record in visual_records
     )
     assets.extend(
-        _asset_record(record, kind="formula", output_dir=output_dir)
+        _asset_record(
+            record,
+            kind="formula",
+            output_dir=output_dir,
+            triage_by_item_id=triage_by_item_id,
+        )
         for record in formula_records
     )
 
@@ -248,33 +289,38 @@ def build_document_ir(
     ir_pages = []
     for page in page_records:
         page_number = page.get("page_number")
-        ir_pages.append(
-            {
-                "page_number": page_number,
-                "title": page.get("markdown_page_title"),
-                "outline": page.get("outline_page_name"),
-                "rotation": page.get("page_rotation_metadata", 0),
-                "layout": _layout_record(page),
-                "asset_ids": [
-                    asset["asset_id"]
-                    for asset in assets
-                    if asset.get("page_number") == page_number
-                    and asset.get("asset_id")
-                ],
-                "provenance": provenance_by_page.get(
-                    page_number,
-                    {
-                        "claims": [],
-                        "owner_by_element_id": {},
-                        "conflict_element_count": 0,
-                        "invalid_element_reference_count": 0,
-                        "conflicts": [],
-                    },
-                ),
-            }
+        page_triage = triage_pages_by_number.get(
+            page_number,
+            page.get("page_triage"),
         )
+        ir_page: dict[str, Any] = {
+            "page_number": page_number,
+            "title": page.get("markdown_page_title"),
+            "outline": page.get("outline_page_name"),
+            "rotation": page.get("page_rotation_metadata", 0),
+            "layout": _layout_record(page),
+            "asset_ids": [
+                asset["asset_id"]
+                for asset in assets
+                if asset.get("page_number") == page_number
+                and asset.get("asset_id")
+            ],
+            "provenance": provenance_by_page.get(
+                page_number,
+                {
+                    "claims": [],
+                    "owner_by_element_id": {},
+                    "conflict_element_count": 0,
+                    "invalid_element_reference_count": 0,
+                    "conflicts": [],
+                },
+            ),
+        }
+        if page_triage is not None:
+            ir_page["triage"] = page_triage
+        ir_pages.append(ir_page)
 
-    return {
+    ir_document: dict[str, Any] = {
         "schema": "nativePDF-structurer/document-ir",
         "schema_version": IR_SCHEMA_VERSION,
         "source": {
@@ -300,3 +346,6 @@ def build_document_ir(
         "pages": ir_pages,
         "assets": assets,
     }
+    if triage_summary is not None:
+        ir_document["triage_summary"] = triage_summary
+    return ir_document

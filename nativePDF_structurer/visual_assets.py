@@ -56,6 +56,10 @@ from PIL import Image
 
 from .geometry import as_fitz_rect, rect_area, rect_center, union_rects
 from .inventory import PageInventory
+from .text_normalization import (
+    escape_markdown_text_line,
+    normalize_cjk_radicals,
+)
 
 VISUAL_REGION_VERTICAL_MERGE_PAGE_RATIO = 0.04
 VISUAL_REGION_HORIZONTAL_MERGE_PAGE_RATIO = 0.02
@@ -290,7 +294,21 @@ def collect_visual_drawing_candidates(
 
         eligible_drawings.append(drawing)
 
-    marker_grid = build_endpoint_marker_grid(eligible_drawings)
+    marker_cache = getattr(page_inventory, "endpoint_marker_cache", None)
+    cached_grid: dict[tuple[int, int], list[int]] | None = None
+    cached_drawings: list[dict] | None = None
+    cached_index_by_id: dict[int, int] | None = None
+    eligible_id_set: set[int] | None = None
+    if marker_cache is not None:
+        cached_drawings, cached_grid, cached_index_by_id = marker_cache
+        eligible_id_set = {id(item) for item in eligible_drawings}
+        if not all(item_id in cached_index_by_id for item_id in eligible_id_set):
+            cached_grid = None
+            cached_drawings = None
+            cached_index_by_id = None
+            eligible_id_set = None
+
+    marker_grid: dict[tuple[int, int], list[int]] | None = None
     candidates: list[dict] = []
     for drawing_index, drawing in enumerate(eligible_drawings):
         drawing_element_id = page_inventory.id_for_payload(
@@ -328,16 +346,30 @@ def collect_visual_drawing_candidates(
                 drawing_is_long_horizontal_single_line(drawing)
             )
 
-        if (
-            (is_filled_horizontal_bar or is_long_horizontal_line)
-            and not drawing_has_endpoint_marker(
-                drawing_index=drawing_index,
-                connector_drawing=drawing,
-                drawings=eligible_drawings,
-                marker_grid=marker_grid,
-            )
-        ):
-            continue
+        if is_filled_horizontal_bar or is_long_horizontal_line:
+            if (
+                cached_grid is not None
+                and cached_drawings is not None
+                and cached_index_by_id is not None
+            ):
+                has_marker = drawing_has_endpoint_marker(
+                    drawing_index=cached_index_by_id[id(drawing)],
+                    connector_drawing=drawing,
+                    drawings=cached_drawings,
+                    marker_grid=cached_grid,
+                    allowed_drawing_identities=eligible_id_set,
+                )
+            else:
+                if marker_grid is None:
+                    marker_grid = build_endpoint_marker_grid(eligible_drawings)
+                has_marker = drawing_has_endpoint_marker(
+                    drawing_index=drawing_index,
+                    connector_drawing=drawing,
+                    drawings=eligible_drawings,
+                    marker_grid=marker_grid,
+                )
+            if not has_marker:
+                continue
 
         candidates.append(
             {
@@ -1905,8 +1937,11 @@ def format_visual_region_native_text(
 
     quote_rows = ["> **图内文字（PDF原生文本）**"]
     for line in ordered_lines:
-        text = " ".join(line["text"].splitlines()).strip()
+        text = " ".join(
+            normalize_cjk_radicals(str(line["text"])).splitlines()
+        ).strip()
         text = text.replace("\\", "\\\\").replace("|", "\\|")
+        text = escape_markdown_text_line(text, in_visual_quote=True)
         if text:
             quote_rows.append(f"> {text}  ")
     return "\n".join(quote_rows) + "\n", ordered_lines
@@ -2142,6 +2177,7 @@ def render_visual_regions(
     render_dpi: int,
     sort_lines_in_reading_order: Callable[..., list[dict]],
     create_claim_manifest: Callable[..., dict],
+    defer_render: bool = False,
 ) -> tuple[
     list[dict],
     list[dict],
@@ -2166,15 +2202,22 @@ def render_visual_regions(
             f"{region_number:02d}.png"
         )
         output_path = regions_dir / output_name
-        render_started = time.perf_counter()
-        pixmap = page.get_pixmap(
-            clip=output_bbox,
-            dpi=render_dpi,
-            alpha=False,
-            annots=True,
-        )
-        pixmap.save(output_path)
-        render_seconds = time.perf_counter() - render_started
+        if defer_render:
+            output_width = 0
+            output_height = 0
+            render_seconds = 0.0
+        else:
+            render_started = time.perf_counter()
+            pixmap = page.get_pixmap(
+                clip=output_bbox,
+                dpi=render_dpi,
+                alpha=False,
+                annots=True,
+            )
+            pixmap.save(output_path)
+            render_seconds = time.perf_counter() - render_started
+            output_width = pixmap.width
+            output_height = pixmap.height
 
         markdown_element, record, render_bbox, region_owned_text_rects = (
             build_visual_region_output_record(
@@ -2183,8 +2226,8 @@ def render_visual_regions(
                 region=region,
                 output_bbox=output_bbox,
                 output_path=output_path,
-                output_width=pixmap.width,
-                output_height=pixmap.height,
+                output_width=output_width,
+                output_height=output_height,
                 render_seconds=render_seconds,
                 page_rect=page.rect,
                 sort_lines_in_reading_order=sort_lines_in_reading_order,

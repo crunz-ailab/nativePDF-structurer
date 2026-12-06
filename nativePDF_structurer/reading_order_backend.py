@@ -2282,6 +2282,373 @@ def apply_attached_separator_heading_precedence(
         "attachments": attachment_records,
     }
 
+
+def interleave_left_margin_side_headings(
+    node_groups: list[list[dict]],
+    page_rect: fitz.Rect,
+    *,
+    row_tolerance_points: float,
+) -> tuple[list[list[dict]], dict]:
+    """将左侧稀疏窄栏小标题按顶边对齐插回右侧正文对应段落之前。
+
+    仅在左列明显窄于右列、左列按纵向空白分成多段独立标题块、中间没有
+    第三栏遮挡，且每个左列标题块都能单调一对一锚定到右侧起始行时合并，
+    避免误伤普通等宽双栏正文。
+    """
+
+    copied_groups = [list(group) for group in node_groups]
+    if len(copied_groups) < 2:
+        return copied_groups, {
+            "enabled": False,
+            "reason": "fewer_than_two_nodes",
+            "merged_pair_count": 0,
+            "pairs": [],
+        }
+
+    text_heights = [
+        element["gaptree_bbox"][3] - element["gaptree_bbox"][1]
+        for group in copied_groups
+        for element in group
+        if element.get("kind", "text") == "text"
+        and element["gaptree_bbox"][3] > element["gaptree_bbox"][1]
+    ]
+    median_line_height = (
+        float(np.median(text_heights))
+        if text_heights
+        else max(page_rect.height * 0.01, 10.0)
+    )
+
+    def rect_for(element: dict) -> fitz.Rect:
+        return fitz.Rect(element["gaptree_bbox"])
+
+    def union_bbox(elements: list[dict]) -> fitz.Rect:
+        result = rect_for(elements[0])
+        for element in elements[1:]:
+            result |= rect_for(element)
+        return result
+
+    def vertical_overlap_ratio(first: fitz.Rect, second: fitz.Rect) -> float:
+        overlap = max(
+            0.0,
+            min(first.y1, second.y1) - max(first.y0, second.y0),
+        )
+        min_h = min(first.height, second.height)
+        return overlap / min_h if min_h > 0 else 0.0
+
+    def split_vertical_blocks(elements: list[dict]) -> list[list[dict]]:
+        ordered = sorted(
+            elements,
+            key=lambda item: (rect_for(item).y0, rect_for(item).x0),
+        )
+        blocks: list[list[dict]] = []
+        for element in ordered:
+            elem_rect = rect_for(element)
+            if not blocks:
+                blocks.append([element])
+                continue
+            prev_rect = rect_for(blocks[-1][-1])
+            gap = elem_rect.y0 - prev_rect.y1
+            same_block_gap = max(
+                max(prev_rect.height, elem_rect.height) * 1.15,
+                row_tolerance_points * 2.5,
+            )
+            if gap <= same_block_gap:
+                blocks[-1].append(element)
+            else:
+                blocks.append([element])
+        return blocks
+
+    pure_text_nodes: list[dict] = []
+    for index, group in enumerate(copied_groups):
+        if not group or any(
+            element.get("kind", "text") != "text" for element in group
+        ):
+            continue
+        pure_text_nodes.append(
+            {
+                "group_index": index,
+                "elements": group,
+                "bbox": union_bbox(group),
+            }
+        )
+
+    if len(pure_text_nodes) < 2:
+        return copied_groups, {
+            "enabled": False,
+            "reason": "fewer_than_two_pure_text_nodes",
+            "merged_pair_count": 0,
+            "pairs": [],
+        }
+
+    candidates: list[dict] = []
+    for left in pure_text_nodes:
+        left_bbox = left["bbox"]
+        if left_bbox.width > page_rect.width * 0.36:
+            continue
+
+        left_blocks = split_vertical_blocks(left["elements"])
+        if len(left_blocks) < 2:
+            continue
+        block_bboxes = [union_bbox(block) for block in left_blocks]
+        inter_block_gaps = [
+            nxt.y0 - cur.y1
+            for cur, nxt in zip(block_bboxes, block_bboxes[1:])
+        ]
+        if (
+            not inter_block_gaps
+            or float(np.median(inter_block_gaps))
+            < median_line_height * 1.8
+        ):
+            continue
+
+        # Collect all pure-text nodes lying cleanly to the right of ``left``
+        # within ``left``'s vertical band (handles right columns split by
+        # indented bullet lists or sub-paragraphs).
+        right_nodes: list[dict] = []
+        for other in pure_text_nodes:
+            if other["group_index"] == left["group_index"]:
+                continue
+            ob = other["bbox"]
+            if ob.x0 <= left_bbox.x1 + 1.0:
+                continue
+            if ob.y1 < left_bbox.y0 - median_line_height * 1.5:
+                continue
+            if ob.y0 > left_bbox.y1 + median_line_height * 3.0:
+                continue
+            right_nodes.append(other)
+
+        if not right_nodes:
+            continue
+
+        right_union_bbox = fitz.Rect(right_nodes[0]["bbox"])
+        for node in right_nodes[1:]:
+            right_union_bbox |= node["bbox"]
+
+        if right_union_bbox.width < left_bbox.width * 1.5:
+            continue
+
+        total_right_elements = sum(len(node["elements"]) for node in right_nodes)
+        if total_right_elements <= len(left["elements"]):
+            continue
+
+        overlap_y0 = max(left_bbox.y0, right_union_bbox.y0)
+        overlap_y1 = min(left_bbox.y1, right_union_bbox.y1)
+        if overlap_y1 <= overlap_y0:
+            continue
+        min_node_height = min(left_bbox.height, right_union_bbox.height)
+        if (overlap_y1 - overlap_y0) < min_node_height * 0.45:
+            continue
+
+        # Ensure no unrelated element lies horizontally between left and the
+        # right column band.
+        claimed_indices = {
+            left["group_index"],
+            *(node["group_index"] for node in right_nodes),
+        }
+        has_middle = False
+        for other_index, other_group in enumerate(copied_groups):
+            if other_index in claimed_indices:
+                continue
+            for element in other_group:
+                er = rect_for(element)
+                if er.y1 <= overlap_y0 or er.y0 >= overlap_y1:
+                    continue
+                cx = (er.x0 + er.x1) / 2.0
+                if left_bbox.x1 < cx < right_union_bbox.x0:
+                    has_middle = True
+                    break
+            if has_middle:
+                break
+        if has_middle:
+            continue
+
+        # Flatten right-column lines in top-to-bottom order while remembering
+        # each element's owning node and local position.
+        right_nodes_sorted = sorted(
+            right_nodes,
+            key=lambda node: (node["bbox"].y0, node["bbox"].x0),
+        )
+        right_entries: list[tuple[int, int, dict, fitz.Rect]] = []
+        for node in right_nodes_sorted:
+            node_idx = node["group_index"]
+            for elem_pos, elem in enumerate(node["elements"]):
+                right_entries.append((node_idx, elem_pos, elem, rect_for(elem)))
+
+        anchor_targets: list[tuple[int, int]] = []
+        search_start = 0
+        valid_alignment = True
+        for block in left_blocks:
+            top_rect = rect_for(block[0])
+            best_entry_idx: int | None = None
+            best_delta = math.inf
+            for entry_idx in range(search_start, len(right_entries)):
+                _, _, _, r_rect = right_entries[entry_idx]
+                delta_y = abs(r_rect.y0 - top_rect.y0)
+                tol = max(top_rect.height, r_rect.height) * 0.90
+                overlap = vertical_overlap_ratio(top_rect, r_rect)
+                if delta_y <= tol or overlap >= 0.30:
+                    if delta_y < best_delta:
+                        best_delta = delta_y
+                        best_entry_idx = entry_idx
+                elif r_rect.y0 > top_rect.y1 + median_line_height * 2.0:
+                    break
+            if best_entry_idx is None:
+                valid_alignment = False
+                break
+            target_node_idx, target_elem_pos, _, _ = right_entries[
+                best_entry_idx
+            ]
+            anchor_targets.append((target_node_idx, target_elem_pos))
+            search_start = best_entry_idx + 1
+
+        if not valid_alignment:
+            continue
+
+        candidates.append(
+            {
+                "left": left,
+                "right_nodes": right_nodes_sorted,
+                "left_blocks": left_blocks,
+                "anchor_targets": anchor_targets,
+                "score": (
+                    right_union_bbox.x0 - left_bbox.x1,
+                    -len(left_blocks),
+                ),
+            }
+        )
+
+    if not candidates:
+        return copied_groups, {
+            "enabled": False,
+            "reason": "no_side_heading_column_pair",
+            "merged_pair_count": 0,
+            "pairs": [],
+        }
+
+    selected: list[dict] = []
+    claimed: set[int] = set()
+    for cand in sorted(candidates, key=lambda item: item["score"]):
+        l_idx = cand["left"]["group_index"]
+        r_indices = {node["group_index"] for node in cand["right_nodes"]}
+        if l_idx in claimed or (r_indices & claimed):
+            continue
+        selected.append(cand)
+        claimed.add(l_idx)
+        claimed.update(r_indices)
+
+    removed_left_indices: set[int] = set()
+    insertions_by_node_pos: dict[tuple[int, int], list[dict]] = defaultdict(list)
+    pair_meta: list[dict] = []
+    for cand in selected:
+        removed_left_indices.add(cand["left"]["group_index"])
+        for block, (target_node_idx, target_elem_pos) in zip(
+            cand["left_blocks"],
+            cand["anchor_targets"],
+        ):
+            for elem in block:
+                elem["side_heading_block"] = True
+            insertions_by_node_pos[(target_node_idx, target_elem_pos)].extend(
+                block
+            )
+        pair_meta.append(
+            {
+                "left_node_index": cand["left"]["group_index"] + 1,
+                "right_node_indices": [
+                    node["group_index"] + 1 for node in cand["right_nodes"]
+                ],
+                "side_heading_block_count": len(cand["left_blocks"]),
+                "right_element_count": sum(
+                    len(node["elements"]) for node in cand["right_nodes"]
+                ),
+            }
+        )
+
+    merged_groups: list[list[dict]] = []
+    for idx, group in enumerate(copied_groups):
+        if idx in removed_left_indices:
+            continue
+        rebuilt: list[dict] = []
+        for elem_pos, elem in enumerate(group):
+            inserted = insertions_by_node_pos.get((idx, elem_pos))
+            if inserted:
+                rebuilt.extend(inserted)
+            rebuilt.append(elem)
+        merged_groups.append(rebuilt)
+
+    return merged_groups, {
+        "enabled": True,
+        "reason": "left_margin_side_headings_interleaved",
+        "merged_pair_count": len(selected),
+        "pairs": pair_meta,
+    }
+
+
+def sort_visual_region_text_lines(
+    lines: list[dict],
+    source_angle: int,
+    page_rect: fitz.Rect,
+    *,
+    row_tolerance_points: float,
+) -> list[dict]:
+    """使用局部GapTree对视觉区域内部标注文本按块排序，避免左右标注逐行交错。"""
+
+    if len(lines) <= 2:
+        return sort_lines_in_reading_order(
+            lines=lines,
+            source_angle=source_angle,
+            page_rect=page_rect,
+            row_tolerance_points=row_tolerance_points,
+        )
+
+    positioned: list[dict] = []
+    for line in lines:
+        rect = fitz.Rect(line["bbox"]).normalize()
+        virtual_bbox = transformed_reading_bbox(
+            rect=rect,
+            source_angle=source_angle,
+            page_rect=page_rect,
+        )
+        virtual_y, virtual_x = transformed_reading_position(
+            rect=rect,
+            source_angle=source_angle,
+            page_rect=page_rect,
+        )
+        positioned.append(
+            {
+                **line,
+                "gaptree_bbox": virtual_bbox,
+                "virtual_y": virtual_y,
+                "virtual_x": virtual_x,
+            }
+        )
+
+    sorter = create_reading_order_backend(
+        backend_name="gaptree",
+        implementation=GapTree,
+        get_bbox=lambda item: item["gaptree_bbox"],
+    )
+    sorter.sort(positioned)
+    node_groups = sorter.get_nodes_text_blocks()
+
+    ordered: list[dict] = []
+    next_row_index = 0
+    for group in node_groups:
+        group_sorted = sort_lines_in_reading_order(
+            lines=group,
+            source_angle=source_angle,
+            page_rect=page_rect,
+            row_tolerance_points=row_tolerance_points,
+        )
+        row_remap: dict[int, int] = {}
+        for item in group_sorted:
+            local_row = item["virtual_row_index"]
+            if local_row not in row_remap:
+                next_row_index += 1
+                row_remap[local_row] = next_row_index
+            item["virtual_row_index"] = row_remap[local_row]
+            ordered.append(item)
+    return ordered
+
 def sort_lines_in_reading_order(
     lines: list[dict],
     source_angle: int,
@@ -2343,12 +2710,12 @@ def sort_lines_in_reading_order(
     return positioned_lines
 
 
-def sort_elements_with_gap_tree(
+def _sort_elements_with_gap_tree_single_band(
     elements: list[dict],
     source_angle: int,
     page_rect: fitz.Rect,
 ) -> tuple[list[dict], dict]:
-    """使用选定空间后端对同方向原子元素进行阅读顺序排序。"""
+    """使用选定空间后端对单个水平带内的同方向原子元素进行排序。"""
     if not elements:
         return [], {
             "backend": "gaptree",
@@ -2417,6 +2784,13 @@ def sort_elements_with_gap_tree(
             row_tolerance_points=TEXT_ROW_TOLERANCE_POINTS,
         )
     )
+    node_groups, side_heading_interleaving = (
+        interleave_left_margin_side_headings(
+            node_groups=node_groups,
+            page_rect=page_rect,
+            row_tolerance_points=TEXT_ROW_TOLERANCE_POINTS,
+        )
+    )
     node_groups, cross_column_leading_row = (
         reparent_cross_column_leading_row(
             node_groups=node_groups,
@@ -2457,7 +2831,12 @@ def sort_elements_with_gap_tree(
         )
         for element in node_group:
             next_row_index += 1
-            if row_group_enabled and element.get("kind", "text") == "text":
+            if (
+                row_group_enabled
+                and element.get("kind", "text") == "text"
+                and not element.get("side_heading_block", False)
+                and not element.get("heading_level")
+            ):
                 virtual_y = element.get(
                     "virtual_y",
                     transformed_reading_position(
@@ -2536,9 +2915,161 @@ def sort_elements_with_gap_tree(
         "fragment_merge": fragment_merge_metadata,
         "column_anchor_correction": column_anchor_correction,
         "same_row_column_pairing": same_row_column_pairing,
+        "side_heading_interleaving": side_heading_interleaving,
         "cross_column_leading_row": cross_column_leading_row,
         "horizontal_partition": horizontal_partition,
         "attached_separator_heading_order": (
             attached_separator_heading_order
+        ),
+    }
+
+
+def sort_elements_with_gap_tree(
+    elements: list[dict],
+    source_angle: int,
+    page_rect: fitz.Rect,
+    *,
+    horizontal_barrier_ys: list[float] | None = None,
+) -> tuple[list[dict], dict]:
+    """使用选定空间后端对同方向原子元素进行阅读顺序排序。"""
+    if not elements:
+        return [], {
+            "backend": "gaptree",
+            "row_count": 0,
+            "cut_count": 0,
+            "node_count": 0,
+            "cuts": [],
+            "nodes": [],
+        }
+
+    active_barriers: list[float] = []
+    if source_angle == 0 and horizontal_barrier_ys:
+        element_spans: list[tuple[float, float]] = []
+        for element in elements:
+            sort_rect = fitz.Rect(
+                element.get("sort_bbox", element["bbox"])
+            ).normalize()
+            render_rect = fitz.Rect(
+                element.get("render_bbox", element["bbox"])
+            ).normalize()
+            span_y0 = min(sort_rect.y0, render_rect.y0)
+            span_y1 = max(sort_rect.y1, render_rect.y1)
+            element_spans.append((span_y0, span_y1))
+
+        for barrier_y in sorted(horizontal_barrier_ys):
+            has_above = False
+            has_below = False
+            straddles = False
+            for span_y0, span_y1 in element_spans:
+                if span_y0 < barrier_y - 1.5 and span_y1 > barrier_y + 1.5:
+                    straddles = True
+                    break
+                if span_y1 <= barrier_y + 1.5:
+                    has_above = True
+                elif span_y0 >= barrier_y - 1.5:
+                    has_below = True
+            if not straddles and has_above and has_below:
+                active_barriers.append(float(barrier_y))
+
+    if not active_barriers:
+        return _sort_elements_with_gap_tree_single_band(
+            elements=elements,
+            source_angle=source_angle,
+            page_rect=page_rect,
+        )
+
+    bands: list[list[dict]] = [[] for _ in range(len(active_barriers) + 1)]
+    for element in elements:
+        sort_rect = fitz.Rect(
+            element.get("sort_bbox", element["bbox"])
+        ).normalize()
+        center_y = (sort_rect.y0 + sort_rect.y1) / 2.0
+        band_index = 0
+        while (
+            band_index < len(active_barriers)
+            and center_y > active_barriers[band_index]
+        ):
+            band_index += 1
+        bands[band_index].append(element)
+
+    combined_elements: list[dict] = []
+    combined_cuts: list[dict] = []
+    combined_nodes: list[dict] = []
+    total_rows = 0
+    row_offset = 0
+    order_offset = 0
+    node_offset = 0
+    last_band_meta: dict[str, Any] = {}
+
+    for band in bands:
+        if not band:
+            continue
+        band_sorted, band_meta = _sort_elements_with_gap_tree_single_band(
+            elements=band,
+            source_angle=source_angle,
+            page_rect=page_rect,
+        )
+        last_band_meta = band_meta
+        total_rows += int(band_meta.get("row_count", 0))
+        combined_cuts.extend(band_meta.get("cuts", []))
+
+        max_row = 0
+        max_order = 0
+        max_node = 0
+        for element in band_sorted:
+            local_row = int(element.get("virtual_row_index", 0))
+            local_order = int(element.get("gaptree_order_index", 0))
+            local_node = int(element.get("gaptree_node_index", 0))
+            max_row = max(max_row, local_row)
+            max_order = max(max_order, local_order)
+            max_node = max(max_node, local_node)
+            element["virtual_row_index"] = row_offset + local_row
+            element["gaptree_order_index"] = order_offset + local_order
+            element["gaptree_node_index"] = (
+                node_offset + local_node if local_node > 0 else 0
+            )
+            combined_elements.append(element)
+
+        for node in band_meta.get("nodes", []):
+            combined_nodes.append(
+                {
+                    **node,
+                    "node_index": node_offset + int(node["node_index"]),
+                }
+            )
+        row_offset += max_row
+        order_offset += max_order
+        node_offset += max_node
+
+    return combined_elements, {
+        "backend": "gaptree",
+        "row_count": total_rows,
+        "cut_count": len(combined_cuts),
+        "node_count": len(combined_nodes),
+        "cuts": combined_cuts,
+        "nodes": combined_nodes,
+        "horizontal_rule_barriers": {
+            "enabled": True,
+            "barrier_ys": [round(value, 3) for value in active_barriers],
+            "band_count": sum(bool(band) for band in bands),
+        },
+        "fragment_merge": last_band_meta.get("fragment_merge", {}),
+        "column_anchor_correction": last_band_meta.get(
+            "column_anchor_correction", {}
+        ),
+        "same_row_column_pairing": last_band_meta.get(
+            "same_row_column_pairing", {}
+        ),
+        "side_heading_interleaving": last_band_meta.get(
+            "side_heading_interleaving", {}
+        ),
+        "cross_column_leading_row": last_band_meta.get(
+            "cross_column_leading_row", {}
+        ),
+        "horizontal_partition": last_band_meta.get(
+            "horizontal_partition", {}
+        ),
+        "attached_separator_heading_order": last_band_meta.get(
+            "attached_separator_heading_order", {}
         ),
     }

@@ -127,6 +127,19 @@ class ArtifactEmitter:
             filename=filename,
         )
 
+    def write_parse_result_triage_manifest(
+        self,
+        result: ParseResult,
+        *,
+        filename: str = "triage_manifest.json",
+    ) -> Path:
+        """Write the VLM/OCR triage manifest owned by ``result``.
+
+        写出 ``ParseResult`` 持有的面向下游VLM/OCR的分流清单JSON。
+        """
+
+        return self.write_json(filename, result.triage_manifest)
+
     def write_json(self, filename: str, payload: Any) -> Path:
         """Serialize one JSON-compatible value as a root-level artifact.
 

@@ -15,9 +15,11 @@ from __future__ import annotations
 import time
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .page_context import PageRunContext
+from .triage import evaluate_page_triage, resolve_scanned_page_asset
 
 
 @dataclass
@@ -33,10 +35,42 @@ def finalize_page_context(
     context: PageRunContext,
     *,
     page_started: float,
+    output_dir: Path | None = None,
 ) -> PageFinalizationResult:
     """Build page provenance and the final Markdown section."""
 
     context.page_total_seconds = time.perf_counter() - page_started
+    context.emitted_markdown_claim_ids = sorted(
+        {
+            str(element["claim_id"])
+            for element in (
+                *context.table_markdown_elements,
+                *context.visual_region_markdown_elements,
+                *context.source_image_markdown_elements,
+                *context.formula_markdown_elements,
+                *context.text_separator_markdown_elements,
+            )
+            if element.get("claim_id") is not None
+        }
+    )
+    context.page_triage = evaluate_page_triage(
+        page_number=context.page_number,
+        page_rect=context.page_rect,
+        text_lines=context.text_lines,
+        source_images=context.source_images,
+        raw_drawings=context.raw_drawings,
+        header_footer_rects=context.header_footer_rects,
+    )
+    if context.page_triage.get("needs_ocr") and output_dir is not None:
+        context.page_triage = resolve_scanned_page_asset(
+            page=context.page,
+            page_rect=context.page_rect,
+            page_number=context.page_number,
+            page_triage=context.page_triage,
+            source_image_records=context.source_image_records,
+            visual_region_records=context.visual_region_records,
+            output_dir=output_dir,
+        )
     precluster = context.precluster_object_exclusions
     table_candidates = context.table_candidates
     table_decisions = context.table_ownership_decisions
@@ -45,6 +79,8 @@ def finalize_page_context(
         "markdown_page_title": context.markdown_page_title,
         "outline_page_name": context.outline_page_name,
         "page_rotation_metadata": context.page.rotation,
+        "page_triage": context.page_triage,
+        "emitted_markdown_claim_ids": list(context.emitted_markdown_claim_ids),
         "header_footer_detection": context.header_footer_record,
         "detected_table_count": len(context.detected_tables),
         "table_candidate_count": len(table_candidates),

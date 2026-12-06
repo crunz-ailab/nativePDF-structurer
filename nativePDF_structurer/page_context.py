@@ -175,6 +175,8 @@ class PageRunContext:
     markdown_lines: list[str] = field(default_factory=list)
     markdown_section: str = ""
     page_record: dict[str, Any] = field(default_factory=dict)
+    page_triage: dict[str, Any] = field(default_factory=dict)
+    emitted_markdown_claim_ids: list[str] = field(default_factory=list)
     page_total_seconds: float = 0.0
     timings: dict[str, float] = field(default_factory=dict)
     stage_history: list[str] = field(default_factory=list)

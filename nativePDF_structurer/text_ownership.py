@@ -72,9 +72,18 @@ def build_stage_f_text_ownership_preview(
 
         contenders: list[dict] = []
         for claim_id, candidate in candidates_by_id.items():
-            structure_bbox = fitz.Rect(
-                candidate["owned_feature_bbox"]
+            claim = claims_by_id[claim_id]
+            claim_metadata = claim.get("metadata") or {}
+            composite_bbox_values = (
+                claim_metadata.get("composite_structure_bbox")
+                if claim_metadata.get("output_group_active")
+                else None
             )
+            structure_bbox = fitz.Rect(
+                composite_bbox_values
+                if composite_bbox_values is not None
+                else candidate["owned_feature_bbox"]
+            ).normalize()
             intersection = text_bbox & structure_bbox
             overlap_ratio = (
                 rect_area(intersection) / text_area
@@ -91,7 +100,6 @@ def build_stage_f_text_ownership_preview(
                 < overlap_threshold
             ):
                 continue
-            claim = claims_by_id[claim_id]
             contenders.append(
                 {
                     "claim_id": claim_id,
