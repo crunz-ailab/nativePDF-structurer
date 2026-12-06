@@ -78,9 +78,10 @@ CLI / RunConfig
     -> ParseResult / ArtifactEmitter
 ```
 
-The runtime is package-native. Development checkpoints and local regression
-assets are excluded from the published source tree; no runtime path imports a
-single-file compatibility parser.
+The runtime lives entirely inside the `nativePDF_structurer` package, with all
+stage dependencies explicitly constructed and injected by `pipeline.py`. Local
+private regression assets and temporary scratch outputs are kept outside the
+published source tree.
 
 ## State ownership
 
@@ -122,151 +123,55 @@ The stage names are defined once in `nativePDF_structurer.page_contract.PageStag
 The debug contract reports a mismatch if a stage is skipped, duplicated, or
 reordered.
 
-## Extracted modules
+## Module boundaries
 
-The first stable module boundaries are deliberately small:
+Modules are organized into six responsibility groups following the pipeline
+execution order. Stage names referenced below correspond directly to the public
+`PageStage` definitions above:
 
+### 1. Entry points, configuration & orchestration
+- `__init__.py` / `__main__.py` / `cli.py`: expose the public Python API (`RunConfig`, `ParseRunContext`, `PageRunContext`, `run`), module entry point, and CLI parser.
+- `config.py` / `run_state.py` / `page_context.py` / `result.py`: define validated immutable run options, document-level shared state, mutable per-page state, and the persistent `ParseResult` model.
+- `pipeline.py`: top-level orchestration boundary containing the page-stage sequence, stage adapters, immutable per-run settings resolution (zero module-level `global` writes), per-page `drawings_cache` eviction, configured-page loop, optional chunked `ProcessPoolExecutor` parallelism (`--workers`), and final summary, IR, `triage_manifest.json`, and `ArtifactEmitter` wiring.
+- `page_commit.py` / `page_finalize.py`: perform page-level scanned-page triage and asset binding during `finalization`, then commit completed page state to `ParseResult`.
+
+### 2. Element inventory, Claims & ownership
 - `claims.py`: Claim manifest normalization and detector-priority policy.
-- `geometry.py`: shared rectangle, center, union, and drawing-item primitives.
-- `inventory.py`: stable page element IDs, logical containers, lazy 64 pt 2D
-  spatial grid index (with an overflow bucket for oversized rects), per-page
-  endpoint-marker grid caching, lazy drawing-item expansion, and Claim conflict
-  resolution with exact tie-breaker reasons.
-- `output_ownership.py`: post-resolution output survival and parent/child
-  visual suppression.
-- `text_ownership.py`: Stage-F native text assignment to surviving outputs.
-- `reading_order_backend.py`: the replaceable reading-order seam, virtual-upright
-  bbox/position transforms, backend-independent same-row narrow-column
-  attachment, left-margin side-heading interleaving, full-width unclaimed
-  horizontal-rule vertical cut barriers, cross-column leading-row repair, and
-  horizontal text fragment coalescing primitives. It also owns the second-stage
-  horizontal XY-Cut that separates a visual atom from a short lower text band
-  while preserving composite visual groups, plus the final explicit
-  separator-before-heading precedence step. Native text retained inside visual
-  regions is ordered using a local GapTree pass so left/right callout boxes do
-  not interleave.
-- `table_detection.py`: the coarse-grained table detection theme. It owns the
-  small-mask precluster, native/geometry/fallback/local-frame detectors,
-  candidate deduplication, page-level table orchestration, structural
-  candidate construction, and table Claim preparation. Its thresholds and
-  parser callbacks arrive through explicit dependency records; it does not
-  read parser globals or own document/page state.
-- `table_structure.py`: candidate policy, Claim construction, geometry-only cell
-  extraction, native/fallback table compatibility objects and merging,
-  rule-position grouping, native-cell boundary checks, explicit axis-aligned
-  grid coverage (`evaluate_table_grid_evidence`, using closed-interval touch
-  checks so both single multi-segment drawings and separate zero-thickness line
-  drawings are covered), visually dominated sparse fake-table filtering
-  (`classify_table_visual_dominance`), parent-container Claim setup, and
-  table-local evidence auditing. A full-screenshot table can claim its bbox
-  content while a parent-container table leaves child visual content available
-  to later ownership stages.
-- `table_skeleton.py`: the intentionally separate, performance-sensitive
-  large-cluster axis-skeleton algorithm. Keeping its 524-line topology and
-  budget-selection logic isolated makes profiling and future table-geometry
-  changes safer without recreating the previous collection of tiny modules.
-- `table_output.py`: table CSV serialization, pure-text Markdown grid
-  serialization (with optional header-row detection), character-weighted
-  orientation inference, rectangular data normalization, CSV matrix rotation,
-  lossless right-angle PNG rotation, PNG/Markdown table atom emission, and
-  single-pass deferred artifact writing after Claim arbitration
-  (`materialize_surviving_table_artifacts`). The direct-Markdown branch remains
-  opt-in for pure-text tables; complex visual tables continue through the
-  screenshot branch.
-- `cross_detector_ownership.py`: cross-detector overlap decisions, visual
-  text-block keys, source-cluster bridge evidence, table/visual composite output
-  groups, stage-D composite finalization (preserving union
-  `composite_structure_bbox`), and independent table-output restore fallback. It
-  coordinates table, visual-region, and table-output records but does not
-  transfer raw element ownership or resolve inventory conflicts.
-- `pipeline.py`: the single editable orchestration boundary. It contains the
-  page-stage sequence, concrete stage adapters, immutable per-run settings
-  resolution (zero module-level `global` writes), per-page `drawings_cache`
-  eviction, configured-page loop, optional chunked `ProcessPoolExecutor`
-  parallelism (`--workers`), and final summary, IR, `triage_manifest.json`, and
-  `ArtifactEmitter` handling. Keeping these closely related concerns together
-  makes later algorithm changes local and avoids a large callback graph spread
-  across several tiny modules.
-- `visual_assets.py`: shared source-image input primitives, image-block
-  normalization, size/transform filtering, crop padding, image-content
-  signatures, vector candidate filtering, mask coordinate helpers, closed
-  visual-container detection, OpenCV initial-region construction, and the
-  vector/source-image candidate merge layer. It also owns the geometric text
-  attachment predicates, one-hop connector promotion helpers, and native
-  visual-text Markdown formatting. It also owns the visual output atom
-  builder for `render_bbox`, `sort_bbox`, Markdown links, and compact records;
-  visual-region Claim manifests are built from the same stable IDs. Page
-  screenshots and coarse-region orchestration are now executed by the same
-  module. Cross-detector ownership remains above this boundary.
-- `header_footer.py`: local header/footer candidate extraction, adjacent footer
-  drawing composition, deterministic hard matching, and document-level sample
-  aggregation into independent header/footer templates. It also performs
-  per-page template matching, exact confirmed-drawing filtering, and optional
-  native header-text extraction for Markdown retention.
-- `formula_regions.py`: formula-line extraction from native font/symbol
-  evidence, double-column classification, vertical candidate clustering, and
-  equation-number attachment. It also performs candidate acceptance, page
-  rendering, Markdown atom construction, and precise formula-text ownership.
-- `figure_captions.py`: assigns external figure-number lines to final surviving
-  visual regions and source images using label structure, vertical adjacency,
-  competing-text exclusion, and one-caption-per-visual ownership.
-- `triage.py`: deterministic, zero-OCR page- and region-level triage manifest
-  generator (`triage_manifest.json`). Detects scanned or garbled-encoding pages,
-  reuses full-page assets or renders fallback PNGs, supersedes child items via
-  `superseded_by_page_escalation`, and normalizes artifact paths to POSIX paths
-  relative to the output directory.
-- `text_normalization.py`: safe CJK Kangxi radical (`U+2F00–U+2FD5`) and
-  standalone CJK Radicals Supplement (`U+2E80–U+2EFF`, with font/context-aware
-  `⼾ → 户/戶`) normalization without full NFKC, plus minimal block-level and
-  strict inline-HTML Markdown escaping.
-- `page_contract.py`: debug-only stage, Claim, bbox, and artifact consistency
-  checks.
-- `page_commit.py` / `page_finalize.py`: transfer of completed page state to
-  document-level results.
-- `artifacts.py` / `emitter.py` / `ir.py`: output layout, debug artifacts,
-  structured intermediate representation (`schema_version = "0.2"`, including
-  page and item triage metadata), and provenance.
-- `markdown_formatter.py`: converts already ordered page atoms into Markdown;
-  it owns heading (including optional physical `(Page N)` provenance),
-  figure-caption, non-text-atom, text-buffer (with optional paragraph reflow and
-  toggleable explanatory page notes), and thematic separator rendering without
-  reading PDF geometry or detector state.
-- `page_reflow.py`: filters already classified text lines, groups them by
-  direction, invokes injected reading-order and geometry predicates, and
-  appends stable directional Markdown sections. It does not own PDF parsing or
-  detector decisions.
-- `rule_geometry.py`: converts raw drawing path items into lightweight axis
-  segments, merges exact collinear fragments, builds page-level horizontal and
-  vertical logical-rule views, and writes the compatibility audit mapping.
-  Thickness, coordinate precision, page-width gates, and the legacy drawing
-  classifier are injected by the core; table and visual ownership remains in
-  downstream stages.
-- `rule_bands.py` / `rule_preclassification.py`: detect visual framework
-  bands and pre-route paired horizontal-rule bands before table detection.
-  Their geometric evidence and thresholds are injected by the compatibility
-  core; the modules do not perform OCR or page reads.
-- `debug_reports.py`: writes the human-readable debug reports for visual
-  regions, source images, formulas, Claim conflicts, logical rules, headings,
-  captions, and header/footer templates. It consumes records only and is
-  inactive in minimal output mode.
-- `layout_geometry.py`: coarse-grained native text extraction, PDF outline page
-  naming, rule-line topology, text separators, rectangle overlap, spatial
-  indexes, and precluster object relations.
-- `visual_processing.py`: source-image handling, vector endpoint/marker rules,
-  visual-region orchestration, preclassified visual-band rendering, and Stage
-  E/F visual/source-image boundary rebuilding.
+- `inventory.py`: stable page element IDs, logical containers, lazy 64 pt 2D spatial grid index (with an overflow bucket for oversized rects), per-page endpoint-marker grid caching, lazy drawing-item expansion, and Claim conflict resolution with exact tie-breaker reasons.
+- `cross_detector_ownership.py`: handles cross-detector overlap relations, visual text-block keys, source-cluster bridge evidence, table/visual composite output groups, post-`claim_resolution` composite finalization (preserving union `composite_structure_bbox`), and independent table-output restoration when a composite group is inactive; never transfers raw element ownership or resolves inventory conflicts directly.
+- `output_ownership.py`: determines surviving outputs after `claim_resolution`, suppresses duplicate parent/child visual outputs, and releases deferred buffers on suppressed items.
+- `text_ownership.py`: assigns native PDF text lines to surviving structural outputs during `boundary_ownership` once all geometric bounds are final, preventing duplicate text claims across detectors.
 
-Page and document stage order, stage adapters, and final output now run through
-`pipeline.py`. It also constructs document-wide resources and assembles the
-explicit dependency objects consumed by detector modules. No historical
-single-file compatibility core participates in the runtime path.
-The visual asset boundary now includes image input, vector candidate filtering,
-mask primitives, closed-container detection, initial connected-component
-construction, structural candidate merging, and geometric text attachment.
-It also formats already-owned native visual text. Cross-detector output
-relations are handled by `cross_detector_ownership.py`; screenshot, visual
-output records, visual Claim construction, and coarse visual-region
-orchestration are part of the visual-processing boundary.
+### 3. Geometry & rule-band preprocessing
+- `geometry.py`: shared rectangle, center, union, and drawing-item primitives.
+- `layout_geometry.py`: native text-line extraction, PDF outline page naming, rule-line topology, text separators, rectangle overlap helpers, spatial utilities, and precluster object relations.
+- `rule_geometry.py`: converts raw drawing path items into lightweight axis-aligned segments, merges exact collinear fragments, builds page-level horizontal and vertical logical rules, and records debug audit mappings when enabled.
+- `rule_bands.py` / `rule_preclassification.py`: detect visual framework bands and pre-route paired horizontal-rule bands (text separators or visual instruction bands) during `rule_bands`; consume only injected geometric evidence and thresholds without reading PDF pages directly.
+
+### 4. Table & visual detection
+- `table_detection.py`: coarse-grained table detection entry point owning small-mask preclustering, native/geometry/local-frame detectors, candidate deduplication, page-level orchestration, structural candidate building, and table Claim preparation via explicit dependency objects.
+- `table_structure.py`: candidate policy, Claim construction, geometry-only cell extraction, native/fallback table compatibility objects and complementary fragment merging, rule-position grouping, native-cell boundary checks, explicit axis-aligned grid coverage (`evaluate_table_grid_evidence`, using closed-interval touch checks for both multi-segment and separate zero-thickness line grids), visually dominated sparse fake-table filtering (`classify_table_visual_dominance`), parent-container Claim setup, and local evidence auditing.
+- `table_skeleton.py`: isolates the performance-sensitive large-cluster axis-skeleton topology and budget-selection algorithm for focused profiling and tuning.
+- `table_output.py`: CSV serialization, pure-text Markdown grid serialization (with optional header-row detection), character-weighted orientation inference, matrix normalization, CSV rotation, lossless right-angle PNG rotation, table atom construction, and single-pass deferred writing of surviving table artifacts during `boundary_ownership` (`materialize_surviving_table_artifacts`).
+- `visual_assets.py`: source-image input normalization, size/transform filtering, crop padding, content signatures, vector candidate filtering, mask coordinates, closed visual-container detection, OpenCV initial connected components, vector/source-image merging, geometric text attachment, one-hop connector promotion, native visual-text Markdown formatting, and visual atom construction with separate `render_bbox` and `sort_bbox`.
+- `visual_processing.py`: source-image handling, vector endpoint/marker rules, coarse visual-region orchestration, preclassified visual-band handling, and final boundary rebuilding plus single-pass deferred rendering of surviving visual and source-image outputs during `boundary_ownership`.
+
+### 5. Page semantics & reading order
+- `header_footer.py`: extracts local header/footer candidates, groups adjacent footer drawings, applies deterministic matching, learns separate header/footer templates from sampled pages, filters confirmed decorative vectors per page, and supports stripping repeating header/footer text or retaining matched header text.
+- `heading_detection.py` / `outline_headings.py`: assign Markdown heading levels during `semantics` using strict PDF outline text matches (plus optional document-wide font-size clustering) and deduplicate the leading page-title outline heading from body prose.
+- `figure_captions.py`: assigns external figure-number lines to final surviving visual regions and source images using label structure, vertical adjacency, competing-text exclusion, and one-caption-per-visual ownership.
+- `formula_regions.py`: extracts display formula lines from native font/symbol evidence, detects two-column layouts, clusters candidates vertically, attaches equation numbers, renders PNG or conservative native LaTeX output, and tracks exact formula-text ownership.
+- `reading_order_backend.py`: exposes the replaceable reading-order seam, virtual-upright coordinate transforms, same-row narrow-column attachment, left-margin side-heading interleaving, full-width unclaimed horizontal-rule vertical cut barriers, cross-column leading-row repair, horizontal text fragment coalescing, second-stage horizontal XY-Cut (separating visual atoms from short lower text bands while preserving composite groups), and separator-before-heading precedence; orders native text inside visual regions using a local GapTree pass so left/right callout boxes do not interleave.
+
+### 6. Text hygiene, output, triage & auditing
+- `text_normalization.py`: safe CJK Kangxi radical (`U+2F00–U+2FD5`) and standalone CJK Radicals Supplement (`U+2E80–U+2EFF`, with font/context-aware `⼾ → 户/戶`) normalization without full NFKC, plus minimal block-level and strict inline-HTML Markdown escaping.
+- `page_reflow.py`: filters classified text lines, groups them by orientation, invokes injected reading-order and geometry predicates, and emits directional Markdown sections.
+- `markdown_formatter.py`: renders ordered page atoms into Markdown — handling headings (with optional physical `(Page N)` provenance), figure captions, non-text atoms, text buffers (with optional paragraph reflow and toggleable explanatory page notes), and thematic separators — without reading PDF geometry or detector state.
+- `triage.py`: deterministic, zero-OCR page- and region-level triage manifest generator (`triage_manifest.json`). Detects scanned or garbled-encoding pages, reuses full-page assets or renders fallback PNGs, supersedes child items via `superseded_by_page_escalation`, and normalizes artifact paths to POSIX paths relative to the output directory.
+- `artifacts.py` / `emitter.py` / `ir.py`: manage output layout, artifact writes, structured intermediate representation (`schema_version = "0.2"`, including page and item triage metadata), and provenance.
+- `page_contract.py`: debug-only stage order, Claim, bbox, and artifact consistency checks.
+- `debug_reports.py`: writes human-readable debug reports for visual regions, source images, formulas, Claim conflicts, logical rules, headings, captions, and header/footer templates; inactive in minimal mode.
+- `regression_manifest.py`: generic output verification CLI comparing relative paths, file sizes, and SHA-256 digests.
 
 ## Claim and ownership model
 
@@ -315,7 +220,7 @@ When changing a detector or ownership rule:
 4. Add a focused unit test for the new geometry or ownership case.
 5. Run the debug contract on focused pages that exercise the changed geometry.
 6. Run focused manifests, then the configured full-range manifests.
-7. Save a checkpoint before handing the output to visual inspection.
+7. Save an output snapshot and regression manifest before handing results to visual review.
 
 For a local regression run, use the generic manifest command:
 

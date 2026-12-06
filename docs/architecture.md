@@ -76,8 +76,8 @@ CLI / RunConfig
     -> ParseResult / ArtifactEmitter
 ```
 
-运行路径完全位于 `nativePDF_structurer` 包内。开发 checkpoint 和本地回归
-资产不会进入发布源码，运行时也不会导入历史单文件解析器。
+运行路径完全位于 `nativePDF_structurer` 包内，所有阶段依赖均由 `pipeline.py`
+显式构造并注入。本地私有回归资产与临时调试产物不进入发布源码树。
 
 ## 状态归属
 
@@ -120,99 +120,52 @@ initialization
 
 ## 模块边界
 
-模块按可维护的算法主题划分，避免重新拆成大量只包含少数函数的小文件：
+模块按算法主题和流水线执行顺序划分为六组，每组保持清晰职责边界；下述阶段名均
+对应 `PageStage` 中的公开定义：
 
+### 1. 入口、配置与编排
+- `__init__.py` / `__main__.py` / `cli.py`：暴露公共 Python API（`RunConfig`、`ParseRunContext`、`PageRunContext`、`run`）、模块入口与命令行参数解析。
+- `config.py` / `run_state.py` / `page_context.py` / `result.py`：定义已校验的不可变运行配置、文档级共享状态、单页中间状态以及最终结果模型 `ParseResult`。
+- `pipeline.py`：总编排边界，定义页面阶段顺序、阶段适配器、不可变单次运行配置解析（零模块级 `global` 写操作）、`drawings_cache` 逐页释放、选定页面循环、可选 `ProcessPoolExecutor` 页级分块并行（`--workers`），以及最终 summary、IR、`triage_manifest.json` 与 `ArtifactEmitter` 调用。
+- `page_commit.py` / `page_finalize.py`：在单页 `finalization` 阶段完成扫描页评估、资产绑定，并将页面结果提交到文档级 `ParseResult`。
+
+### 2. 图元台账、Claim 与归属
 - `claims.py`：规范化 Claim 清单并定义检测器优先级策略。
+- `inventory.py`：生成稳定页面图元 ID，维护逻辑容器与惰性 64pt 2D 空间网格索引（含超大框溢出桶），缓存单页端点标记网格，按需展开 drawing item，并按检测器优先级、置信度、特征数和稳定 ID 解决 Claim 冲突。
+- `cross_detector_ownership.py`：在 `output_proposal` 与 `claim_resolution` 阶段处理跨检测器 overlap 关系、视觉文本块键、source cluster 连接证据、表格/视觉复合输出组、冲突仲裁后的复合结果确认（保留并集 `composite_structure_bbox`）以及失效复合组中的独立表格输出恢复；不转移原始图元所有权，也不直接裁决 inventory 冲突。
+- `output_ownership.py`：在 `claim_resolution` 后判断各候选输出是否存活，并抑制父子视觉区域的重复输出及释放被抑制项的延迟缓存。
+- `text_ownership.py`：在 `boundary_ownership` 阶段、所有结构边界确定之后，统一计算并分配原生文字行归属，避免同一文字行被多个检测器重复认领。
+
+### 3. 几何与规则线预分类
 - `geometry.py`：提供矩形、中心点、并集和 drawing item 等共享几何原语。
-- `inventory.py`：生成稳定页面图元 ID，维护逻辑容器与惰性 64pt 2D 空间网格索引
-  （含超大框溢出桶），缓存单页端点标记网格，按需展开 drawing item，并按检测器
-  优先级、置信度、特征数和稳定 ID 解决 Claim 冲突。
-- `output_ownership.py`：在冲突解决后判断输出是否存活，并抑制父子视觉区域的
-  重复输出。
-- `text_ownership.py`：在结构边界确定后执行阶段 F 的原生文字归属。
-- `reading_order_backend.py`：提供可替换的阅读顺序接口、虚拟正向坐标变换、
-  同行窄列附着、左窄栏小标题与右正文交错重排、全宽未认领水平线垂直切分屏障、
-  跨列首行修复和水平文字碎片合并。它还执行第二阶段横向 XY-Cut，用于将视觉对象
-  与其下方短文本带分开，同时保持复合视觉组；最终再应用“分隔符位于标题之前”的
-  显式顺序规则。视觉区域内部原生文字使用局部 GapTree 排序，避免左右标注框逐行
-  交错。
-- `table_detection.py`：表格检测的粗粒度入口，包含小掩码预聚簇、原生检测、
-  几何补检、fallback、局部框架检测、候选去重、页面级编排、结构候选构建和
-  Table Claim 准备。阈值与解析回调通过显式依赖对象传入，不直接读取 pipeline
-  的全局变量。
-- `table_structure.py`：负责表格候选策略、Claim 构建、纯几何单元格提取、
-  原生/fallback 表格兼容对象及合并、规则线位置分组、原生单元格边界检查、
-  显式轴向网格覆盖评估（`evaluate_table_grid_evidence`，使用闭区间相交判断兼容
-  单多线段网格与独立零厚度线段网格）、视觉主导稀疏假表过滤
-  （`classify_table_visual_dominance`）、父容器 Claim 和表格局部证据审计。
-  完整截图表格可以认领 bbox 内部内容，而父容器表格可以把子视觉内容留给后续
-  所有权阶段。
-- `table_skeleton.py`：独立保存性能敏感的大簇轴向骨架算法。拓扑和预算选择
-  逻辑集中在这里，便于性能分析和修改表格几何，而不影响其他模块。
-- `table_output.py`：负责 CSV、纯文本 Markdown 网格（支持可选表头行检测）、
-  方向推断、矩阵规范化、CSV 旋转、直角 PNG 无损旋转、PNG/Markdown 表格原子输出，
-  以及 Claim 仲裁后的单次延迟落盘（`materialize_surviving_table_artifacts`）。
-  纯文本表格直接输出 Markdown 的路径保持为可选项；复杂视觉表格继续使用截图路径。
-- `cross_detector_ownership.py`：处理跨检测器的 overlap 关系、视觉文本块键、
-  source cluster 连接证据、表格/视觉复合输出组、阶段 D 复合结果确认和独立
-  表格输出恢复。它协调表格、视觉区域和表格输出记录，但不转移原始图元所有权，
-  也不直接解决 inventory 冲突。
-- `pipeline.py`：可编辑的总编排边界，包含页面阶段顺序、具体阶段适配器、不可变
-  单次运行配置解析（零模块级 `global` 写操作）、`drawings_cache` 逐页释放、
-  选定页面循环、可选 `ProcessPoolExecutor` 页级分块并行（`--workers`），以及
-  最终 summary、IR、`triage_manifest.json` 和 `ArtifactEmitter` 处理。将这些
-  紧密相关的工作保留在同一模块，可以让后续算法修改保持局部化，避免形成分散的
-  回调图。
-- `visual_assets.py`：负责原始图片输入、图片 block 规范化、尺寸/变换过滤、
-  crop padding、内容摘要、矢量候选过滤、掩码坐标、封闭视觉容器检测、OpenCV
-  初始区域构建以及矢量与原始图片候选合并。它还包含文字附着几何判据、一跳
-  连接件提升、图内原生文字 Markdown 格式化，以及基于 `render_bbox`、
-  `sort_bbox` 构建视觉输出原子的逻辑。
-- `header_footer.py`：提取局部页眉页尾候选，组合相邻页尾 drawing，执行确定性
-  硬匹配，并从文档采样页分别学习页眉和页尾模板。逐页匹配只过滤确认命中的
-  drawing，同时可以选择将原生页眉文字保留到 Markdown。
-- `formula_regions.py`：依据原生字体和符号证据提取公式行，判断双栏布局，垂直
-  聚合候选并附着公式编号；随后完成候选接受、页面渲染、Markdown 原子构建和
-  精确公式文字归属。
-- `figure_captions.py`：根据标签结构、垂直邻近、竞争正文排除和“一图一题”规则，
-  将外部图题行分配给最终存活的视觉区域与原始图片。
-- `triage.py`：在不引入 OCR 或模型的前提下，基于原生几何、图像并集覆盖率与文字
-  编码指标执行扫描页检测、整页资产复用/补渲、子项防重复升级去重
-  （`superseded_by_page_escalation`）以及相对输出根目录 POSIX 路径归一化，生成
-  `triage_manifest.json`。
-- `text_normalization.py`：负责康熙部首（`U+2F00–U+2FD5`）与部首补充区独立汉字
-  （`U+2E80–U+2EFF`，含 `⼾ → 户/戶` 字体/上下文区分）的安全规范化，以及块级
-  触发器与严格行内 HTML 标签的最小必要 Markdown 转义。
-- `page_contract.py`：执行仅调试模式启用的阶段、Claim、bbox 和资源一致性检查。
-- `page_commit.py` / `page_finalize.py`：把完成的页面状态提交到文档级结果。
-- `artifacts.py` / `emitter.py` / `ir.py`：管理输出布局、调试资源、结构化中间
-  表示（`schema_version = "0.2"`，包含页面与项级 triage 元数据）和 provenance。
-- `markdown_formatter.py`：把已经排序的页面原子转换为 Markdown，负责标题（含
-  可选物理 `(Page N)` 来源标注）、图题、非文字原子、文字缓冲（含可选自然段落
-  重排与可关闭固定说明 blockquote）和语义分隔符渲染，不读取 PDF 几何或检测器
-  状态。
-- `page_reflow.py`：过滤已经分类的文字行，按方向分组，调用注入的阅读顺序和
-  几何判据，并追加稳定的方向性 Markdown 章节。它不负责 PDF 解析或检测决策。
-- `rule_geometry.py`：把原始 drawing path item 转换为轻量轴向线段，合并精确
-  共线片段，构建页面级横向/纵向逻辑规则线，并记录审计映射。
-- `rule_bands.py` / `rule_preclassification.py`：检测视觉框架带，并在表格检测前
-  预分流成对水平规则带。模块只处理注入的几何证据和阈值，不执行 OCR 或重复
-  读取页面。
-- `debug_reports.py`：输出视觉区域、原始图片、公式、Claim 冲突、逻辑规则线、
-  标题、图题和页眉页尾模板的人类可读调试报告；最简输出模式不会调用它。
-- `layout_geometry.py`：负责粗粒度原生文字提取、PDF 目录页名、规则线拓扑、
-  文字分隔符、矩形 overlap、空间索引和预聚簇对象关系。
-- `visual_processing.py`：处理原始图片、矢量端点/标记规则、视觉区域编排、
-  预分类视觉带渲染，以及阶段 E/F 的视觉区域与原图边界重建。
+- `layout_geometry.py`：负责原生文字行提取、PDF 目录页名、规则线拓扑、文字分隔符、矩形 overlap、空间辅助查询和预聚簇对象关系。
+- `rule_geometry.py`：把原始 drawing path item 转换为轻量轴向线段，合并精确共线片段，构建页面级横向/纵向逻辑规则线，并在调试模式下记录审计映射。
+- `rule_bands.py` / `rule_preclassification.py`：检测视觉框架带，并在 `rule_bands` 阶段预分流成对水平规则带（纯文字分隔符或视觉说明带）；仅消费注入的几何证据与阈值，不直接读取 PDF 页面。
 
-页面和文档阶段顺序、阶段适配器以及最终输出都由 `pipeline.py` 编排。
-`pipeline.py` 同时构建文档级共享资源和各检测器使用的显式依赖对象。运行路径
-不再依赖历史单文件实现。
+### 4. 表格与视觉检测
+- `table_detection.py`：表格检测主入口，包含小掩码预聚簇、原生检测、几何补检、局部框架检测、候选去重、页面级编排、结构候选构建和 Table Claim 准备；阈值与回调通过显式依赖对象传入。
+- `table_structure.py`：负责表格候选策略、Claim 构建、纯几何单元格提取、原生/补检表格兼容对象及互补片段合并、规则线位置分组、原生单元格边界检查、显式轴向网格覆盖评估（`evaluate_table_grid_evidence`，以闭区间相交判断兼容单多线段网格与独立零厚度线段网格）、视觉主导稀疏假表过滤（`classify_table_visual_dominance`）、父容器 Claim 与局部证据审计。
+- `table_skeleton.py`：独立承载性能敏感的大簇轴向骨架拓扑与预算选择算法，便于单独分析与调优。
+- `table_output.py`：负责 CSV 序列化、纯文本 Markdown 网格（支持可选表头行检测）、主文字方向推断、矩阵规范化、CSV 旋转、直角 PNG 无损旋转、表格原子构建，以及在 `boundary_ownership` 阶段仅对最终存活项执行单次延迟落盘（`materialize_surviving_table_artifacts`）。
+- `visual_assets.py`：负责原始图片输入与规范化、尺寸/变换过滤、crop padding、内容摘要、矢量候选过滤、掩码坐标、封闭视觉容器检测、OpenCV 初始连通域构建、矢量与原图候选合并、几何文字附着、一跳连接件提升、图内原生文字 Markdown 格式化，以及基于 `render_bbox`、`sort_bbox` 的视觉输出原子构建。
+- `visual_processing.py`：负责原始图片处理、矢量端点/标记规则、粗粒度视觉区域编排、预分类视觉带处理，以及 `boundary_ownership` 阶段的视觉区域/原图最终边界重建与单次延迟渲染落盘。
 
-视觉资源边界覆盖图片输入、矢量候选过滤、掩码原语、封闭容器检测、初始连通域
-构建、结构候选合并和几何文字附着。跨检测器输出关系由
-`cross_detector_ownership.py` 处理；截图、视觉输出记录、视觉 Claim 和粗粒度
-视觉区域编排属于视觉处理边界。
+### 5. 页面语义与阅读顺序
+- `header_footer.py`：提取局部页眉页尾候选、组合相邻页尾 drawing、执行确定性硬匹配，并从采样页学习独立的页眉/页尾模板；逐页过滤确认命中的装饰矢量，并支持剔除重复页眉页脚文本或显式保留页眉文字。
+- `heading_detection.py` / `outline_headings.py`：在 `semantics` 阶段基于 PDF 大纲精确匹配（及可选的全文档字号聚类推断）识别章节标题层级，并对页首大纲标题做正文去重。
+- `figure_captions.py`：根据标签结构、垂直邻近、竞争正文排除和“一图一题”规则，将外部图题行分配给最终存活的视觉区域与原始图片。
+- `formula_regions.py`：依据原生字体和符号证据提取公式行、判断双栏布局、垂直聚合候选并附着公式编号，完成渲染图或保守原生 LaTeX 输出及精确公式文字归属。
+- `reading_order_backend.py`：提供可替换的阅读顺序接口、虚拟正向坐标变换、同行窄列附着、左窄栏小标题与右正文交错重排、全宽未认领水平线垂直切分屏障、跨列首行修复、水平文字碎片合并、第二阶段横向 XY-Cut（分离视觉对象与下方短文本带同时保持复合视觉组），以及分隔符优先于标题的顺序规则；视觉区域内部原生文字通过局部 GapTree 排序，避免左右标注框逐行交错。
+
+### 6. 文本治理、输出、分流与审计
+- `text_normalization.py`：负责康熙部首（`U+2F00–U+2FD5`）与部首补充区独立汉字（`U+2E80–U+2EFF`，含基于字体/上下文的 `⼾ → 户/戶`）的安全规范化，以及块级触发器与严格行内 HTML 标签的最小必要 Markdown 转义。
+- `page_reflow.py`：过滤已分类文字行、按方向分组、调用注入的阅读顺序与几何判据，并生成方向性 Markdown 章节。
+- `markdown_formatter.py`：将已排序的页面原子渲染为 Markdown，负责标题（含可选物理 `(Page N)` 来源标注）、图题、非文字原子、文字缓冲（含可选自然段落重排与可关闭固定说明 blockquote）和语义分隔符，不读取 PDF 几何或检测器状态。
+- `triage.py`：基于原生几何、图像并集覆盖率与文字编码指标执行扫描页检测、整页资产复用或补渲、子项防重复升级去重（`superseded_by_page_escalation`）以及相对输出根目录 POSIX 路径归一化，生成 `triage_manifest.json`。
+- `artifacts.py` / `emitter.py` / `ir.py`：管理输出目录布局、资源写出、结构化中间表示（`schema_version = "0.2"`，包含页面与项级 triage 元数据）与 provenance。
+- `page_contract.py`：仅在调试模式下执行的阶段顺序、Claim、bbox 与资源一致性契约检查。
+- `debug_reports.py`：生成视觉区域、原始图片、公式、Claim 冲突、逻辑规则线、标题、图题与页眉页尾模板的可读调试报告；最简输出模式不调用。
+- `regression_manifest.py`：通用的输出目录校验工具，按相对路径、文件大小与 SHA-256 生成和比对 manifest。
 
 ## Claim 与所有权模型
 
@@ -258,7 +211,7 @@ initialization
 4. 为新增几何或所有权情况添加专项单元测试。
 5. 在覆盖相关几何结构的聚焦页面上运行调试契约。
 6. 先运行聚焦 manifest，再运行配置范围的 full-range manifests。
-7. 在把结果交给视觉检查前保存 checkpoint。
+7. 在把结果交给视觉检查前保存输出快照与回归 manifest，便于前后对比。
 
 本地回归可以使用通用 manifest 命令：
 

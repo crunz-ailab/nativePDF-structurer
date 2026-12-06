@@ -55,7 +55,7 @@ Use it **standalone** when you only need clean Markdown, assets, and CSVs, or pl
 - **Generic reading-order reconstruction**: Built on an extended GapTree spatial backend supporting rotated text, multi-column layouts, narrow numbering columns, local GapTree sorting inside visual regions (avoiding interleaved callout boxes), left-margin side-heading interleaving, and full-width horizontal rule vertical cut barriers.
 
 ### Fast, Clean & Deterministic
-- **Zero-orphan single-pass rendering**: Defers PNG and CSV disk writes until after Claim arbitration and Stage E/F so only surviving emitted outputs are rendered once — leaving zero unreferenced orphan files on disk.
+- **Zero-orphan single-pass rendering**: Defers PNG and CSV disk writes until after Claim arbitration and final boundary/text ownership resolution so only surviving emitted outputs are rendered once — leaving zero unreferenced orphan files on disk.
 - **Spatial indexing & bounded memory**: Uses a lazy 64 pt 2D spatial grid (with oversized-rect overflow handling) in `PageInventory`, caches per-page endpoint marker grids, skips debug audit construction in minimal mode, and evicts per-page drawing caches as processing advances.
 - **Thread/process-clean `--workers`**: Zero module-level `global` state mutations in `pipeline.py`, enabling chunked multi-process execution (`--workers N`) with **byte-for-byte identical** Markdown and `triage_manifest.json` output.
 - **Full debug & audit trail**: Optional `--debug-output` emits `document_ir.json` (schema `0.2`), per-detector JSON records, human-readable audit reports, GapTree visual overlays, and page-stage contract checks.
