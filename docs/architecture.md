@@ -6,7 +6,7 @@ NativePDF Structurer 是一个面向数字原生 PDF 的零 OCR、零模型依�
 它的输出不只是 Markdown 转换结果，而是：
 
 ```text
-Markdown + 引用资源 + 结构化 IR + provenance
+Markdown + 引用资源 + triage_manifest.json + 结构化 IR + provenance
 ```
 
 解析器直接使用 PDF 中已有的文字、字体、图片、drawing 和坐标层，不要求
@@ -45,9 +45,9 @@ nativePDF-structurer/
 │   ├── header_footer.py / heading_detection.py
 │   ├── outline_headings.py / figure_captions.py / formula_regions.py
 │   │                                  # 页边模板、标题、图题和公式区域
-│   ├── page_reflow.py / markdown_formatter.py
-│   ├── artifacts.py / emitter.py / ir.py / result.py
-│   │                                  # Markdown、资源、IR 和最终结果
+│   ├── page_reflow.py / markdown_formatter.py / text_normalization.py
+│   ├── artifacts.py / emitter.py / ir.py / triage.py / result.py
+│   │                                  # Markdown、文本规范化、资源、IR、分流清单与结果
 │   ├── page_contract.py / debug_reports.py / regression_manifest.py
 │   │                                  # 调试契约、审计报告和输出回归
 │   └── _vendor/
@@ -124,37 +124,45 @@ initialization
 
 - `claims.py`：规范化 Claim 清单并定义检测器优先级策略。
 - `geometry.py`：提供矩形、中心点、并集和 drawing item 等共享几何原语。
-- `inventory.py`：生成稳定页面图元 ID，维护逻辑容器，按需展开 drawing item，
-  并解决 Claim 冲突。
+- `inventory.py`：生成稳定页面图元 ID，维护逻辑容器与惰性 64pt 2D 空间网格索引
+  （含超大框溢出桶），缓存单页端点标记网格，按需展开 drawing item，并按检测器
+  优先级、置信度、特征数和稳定 ID 解决 Claim 冲突。
 - `output_ownership.py`：在冲突解决后判断输出是否存活，并抑制父子视觉区域的
   重复输出。
 - `text_ownership.py`：在结构边界确定后执行阶段 F 的原生文字归属。
 - `reading_order_backend.py`：提供可替换的阅读顺序接口、虚拟正向坐标变换、
-  同行窄列附着、跨列首行修复和水平文字碎片合并。它还执行第二阶段横向
-  XY-Cut，用于将视觉对象与其下方短文本带分开，同时保持复合视觉组；最终再
-  应用“分隔符位于标题之前”的显式顺序规则。视觉区域、原始图片和预分类规则
-  带内部保留的原生文字也由同一排序器处理。
+  同行窄列附着、左窄栏小标题与右正文交错重排、全宽未认领水平线垂直切分屏障、
+  跨列首行修复和水平文字碎片合并。它还执行第二阶段横向 XY-Cut，用于将视觉对象
+  与其下方短文本带分开，同时保持复合视觉组；最终再应用“分隔符位于标题之前”的
+  显式顺序规则。视觉区域内部原生文字使用局部 GapTree 排序，避免左右标注框逐行
+  交错。
 - `table_detection.py`：表格检测的粗粒度入口，包含小掩码预聚簇、原生检测、
   几何补检、fallback、局部框架检测、候选去重、页面级编排、结构候选构建和
   Table Claim 准备。阈值与解析回调通过显式依赖对象传入，不直接读取 pipeline
   的全局变量。
 - `table_structure.py`：负责表格候选策略、Claim 构建、纯几何单元格提取、
   原生/fallback 表格兼容对象及合并、规则线位置分组、原生单元格边界检查、
-  父容器 Claim 和表格局部证据审计。复杂内部 drawing 不会因此被扣分：完整
-  截图表格可以认领 bbox 内部内容，而父容器表格可以把子视觉内容留给后续
+  显式轴向网格覆盖评估（`evaluate_table_grid_evidence`，使用闭区间相交判断兼容
+  单多线段网格与独立零厚度线段网格）、视觉主导稀疏假表过滤
+  （`classify_table_visual_dominance`）、父容器 Claim 和表格局部证据审计。
+  完整截图表格可以认领 bbox 内部内容，而父容器表格可以把子视觉内容留给后续
   所有权阶段。
 - `table_skeleton.py`：独立保存性能敏感的大簇轴向骨架算法。拓扑和预算选择
   逻辑集中在这里，便于性能分析和修改表格几何，而不影响其他模块。
-- `table_output.py`：负责 CSV、纯文本 Markdown 网格、方向推断、矩阵规范化、
-  CSV 旋转、直角 PNG 无损旋转以及 PNG/Markdown 表格原子输出。纯文本表格
-  直接输出 Markdown 的路径保持为可选项；复杂视觉表格继续使用截图路径。
+- `table_output.py`：负责 CSV、纯文本 Markdown 网格（支持可选表头行检测）、
+  方向推断、矩阵规范化、CSV 旋转、直角 PNG 无损旋转、PNG/Markdown 表格原子输出，
+  以及 Claim 仲裁后的单次延迟落盘（`materialize_surviving_table_artifacts`）。
+  纯文本表格直接输出 Markdown 的路径保持为可选项；复杂视觉表格继续使用截图路径。
 - `cross_detector_ownership.py`：处理跨检测器的 overlap 关系、视觉文本块键、
   source cluster 连接证据、表格/视觉复合输出组、阶段 D 复合结果确认和独立
   表格输出恢复。它协调表格、视觉区域和表格输出记录，但不转移原始图元所有权，
   也不直接解决 inventory 冲突。
-- `pipeline.py`：可编辑的总编排边界，包含页面阶段顺序、具体阶段适配器、选定
-  页面循环以及最终 summary、IR 和 `ArtifactEmitter` 处理。将这些紧密相关的
-  工作保留在同一模块，可以让后续算法修改保持局部化，避免形成分散的回调图。
+- `pipeline.py`：可编辑的总编排边界，包含页面阶段顺序、具体阶段适配器、不可变
+  单次运行配置解析（零模块级 `global` 写操作）、`drawings_cache` 逐页释放、
+  选定页面循环、可选 `ProcessPoolExecutor` 页级分块并行（`--workers`），以及
+  最终 summary、IR、`triage_manifest.json` 和 `ArtifactEmitter` 处理。将这些
+  紧密相关的工作保留在同一模块，可以让后续算法修改保持局部化，避免形成分散的
+  回调图。
 - `visual_assets.py`：负责原始图片输入、图片 block 规范化、尺寸/变换过滤、
   crop padding、内容摘要、矢量候选过滤、掩码坐标、封闭视觉容器检测、OpenCV
   初始区域构建以及矢量与原始图片候选合并。它还包含文字附着几何判据、一跳
@@ -167,13 +175,22 @@ initialization
   聚合候选并附着公式编号；随后完成候选接受、页面渲染、Markdown 原子构建和
   精确公式文字归属。
 - `figure_captions.py`：根据标签结构、垂直邻近、竞争正文排除和“一图一题”规则，
-  将外部图题行分配给最终视觉输出。
+  将外部图题行分配给最终存活的视觉区域与原始图片。
+- `triage.py`：在不引入 OCR 或模型的前提下，基于原生几何、图像并集覆盖率与文字
+  编码指标执行扫描页检测、整页资产复用/补渲、子项防重复升级去重
+  （`superseded_by_page_escalation`）以及相对输出根目录 POSIX 路径归一化，生成
+  `triage_manifest.json`。
+- `text_normalization.py`：负责康熙部首（`U+2F00–U+2FD5`）与部首补充区独立汉字
+  （`U+2E80–U+2EFF`，含 `⼾ → 户/戶` 字体/上下文区分）的安全规范化，以及块级
+  触发器与严格行内 HTML 标签的最小必要 Markdown 转义。
 - `page_contract.py`：执行仅调试模式启用的阶段、Claim、bbox 和资源一致性检查。
 - `page_commit.py` / `page_finalize.py`：把完成的页面状态提交到文档级结果。
 - `artifacts.py` / `emitter.py` / `ir.py`：管理输出布局、调试资源、结构化中间
-  表示和 provenance。
-- `markdown_formatter.py`：把已经排序的页面原子转换为 Markdown，负责标题、
-  图题、非文字原子、文字缓冲和语义分隔符渲染，不读取 PDF 几何或检测器状态。
+  表示（`schema_version = "0.2"`，包含页面与项级 triage 元数据）和 provenance。
+- `markdown_formatter.py`：把已经排序的页面原子转换为 Markdown，负责标题（含
+  可选物理 `(Page N)` 来源标注）、图题、非文字原子、文字缓冲（含可选自然段落
+  重排与可关闭固定说明 blockquote）和语义分隔符渲染，不读取 PDF 几何或检测器
+  状态。
 - `page_reflow.py`：过滤已经分类的文字行，按方向分组，调用注入的阅读顺序和
   几何判据，并追加稳定的方向性 Markdown 章节。它不负责 PDF 解析或检测决策。
 - `rule_geometry.py`：把原始 drawing path item 转换为轻量轴向线段，合并精确
@@ -227,7 +244,8 @@ initialization
 - Markdown 输出文件、provenance 记录和资源路径存在；
 - 活跃输出路径不重复。
 
-最简模式只写入正常 Markdown 和引用资源。调试 JSON、报告、阶段历史及契约
+最简模式只写入主 Markdown、最终存活且被引用的资源（通过延迟单次落盘避免孤儿
+文件），以及默认开启的 `triage_manifest.json`。调试 JSON、报告、阶段历史及契约
 警告均为可选输出。
 
 ## 安全扩展流程

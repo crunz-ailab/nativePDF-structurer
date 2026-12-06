@@ -4,154 +4,89 @@
 
 [![PyPI](https://img.shields.io/pypi/v/nativePDF-structurer?logo=pypi&logoColor=white)](https://pypi.org/project/nativePDF-structurer/)
 [![Python 3.12 | 3.13 | 3.14](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://github.com/crunz-ai/nativePDF-structurer/actions/workflows/tests.yml/badge.svg)](https://github.com/crunz-ai/nativePDF-structurer/actions/workflows/tests.yml)
+[![Tests](https://github.com/crunz-ailab/nativePDF-structurer/actions/workflows/tests.yml/badge.svg)](https://github.com/crunz-ailab/nativePDF-structurer/actions/workflows/tests.yml)
 
-A zero-OCR, zero-model document structuring tool for large digital-native PDF
-documents.
+**A deterministic, zero-OCR, zero-model Native-First PDF structuring and region-triage frontend for RAG and selective VLM routing.**
 
-The project is primarily designed for technical documents published by
-manufacturers, including equipment operation manuals, service manuals,
-installation instructions, product selection guides, electrical manuals, and
-technical catalogs. These PDFs often contain tens or hundreds of pages with
-repeated headers and footers, parameter tables, numbered procedures, equipment
-illustrations, vector annotations, and mixed text-and-graphic regions.
-NativePDF Structurer is optimized around those structures.
+Built for large digital-native technical manuals (operation, service, and installation guides, electrical catalogs, and product selection books), NativePDF Structurer parses PyMuPDF's native text, fonts, raster images, vector paths, and PDF outlines into clean Markdown, unclipped visual crops, CSV tables, and a machine-readable `triage_manifest.json` — with no GPU, no OCR engine, no layout ML model, and no external API calls.
 
-Academic papers can be processed as ordinary digital-native PDFs, but they are
-not the primary target of the current release. The project does not treat exact
-reconstruction of complex equations as a goal. Equations are kept as rendered
-page images by default; the optional LaTeX path makes a conservative attempt
-only for simple expressions that are clearly linearized by the native text
-layer, and its result is not guaranteed to be reliable or mathematically
-equivalent. The project also does not include specialized models for citation
-relationships, two-column paper templates, or semantic section classification.
-For shorter papers, especially when equation recovery, OCR, chart understanding,
-or image semantics are required, a mature tool with
-model- or VLM-based parsing paths such as
-[MinerU](https://github.com/opendatalab/MinerU) is generally a better choice.
+---
 
-## Project focus
+## Why NativePDF Structurer?
 
-The project is concerned with whether a long document can enter a RAG pipeline
-reliably, rather than only producing a visually plausible single-page Markdown
-conversion. Typical inputs have the following characteristics:
+Sending every page of a 300-page manufacturer catalog through an OCR engine or VLM wastes latency, cost, and accuracy — native text layers already contain exact model numbers, tolerances, and prose. Conversely, naive text extractors break reading order, shatter exploded diagrams, drop callout labels, and turn CAD drawings into bogus tables.
 
-- many pages whose section hierarchy, page names, and source locations must be
-  retained;
-- repeated page templates whose decorative header and footer drawings must be
-  excluded;
-- native images, vector drawings, connector lines, numbered labels, and
-  explanatory text mixed in the same content area;
-- parameter tables, equipment diagrams, and procedural steps on the same page,
-  requiring reconstructed reading order;
-- outputs that must support human reading, RAG chunking, and source tracing.
-
-The design goal is to recover as much structure as possible from complex
-digital-native PDFs without image-semantic recognition or VLM inference. In
-the target domain of manufacturer manuals and technical catalogs, the project
-aims for output usability approaching that of full document-parsing systems
-such as MinerU. This is a project direction, not a claim of benchmarked parity
-on a shared evaluation dataset; the dependency profiles and strongest use cases
-of the two approaches are different.
-
-The project does not use OCR or a vision-language model to guess page semantics.
-It builds an auditable structure from the PDF's existing text layer, fonts,
-coordinates, image objects, and vector paths. It is therefore best suited to
-digital-native manufacturer PDFs whose text and drawing objects are intact.
-
-NativePDF Structurer can be used independently or as the structured input layer
-for a downstream RAG or multimodal pipeline. When image semantics are not
-required, its Markdown, images, tables, and optional IR can be treated as the
-final deliverables. The project identifies images, vector drawings, tables, and
-their spatial relations, and preserves native text found inside figures. It
-does not infer what an equipment image means or generate image descriptions,
-fault explanations, or operational semantics.
-
-When a downstream task needs image understanding, pass the visual-region PNG
-files, tables, Markdown, IR, and provenance to a VLM. Deterministic PDF
-segmentation, ordering, and source tracing are then completed before model-based
-semantic enrichment is applied only where it is useful.
-
-The output is more than Markdown. It can include:
-
-- Markdown suitable for reading and retrieval chunking;
-- referenced images, table CSV files, and rendered equation images;
-- an optional structured intermediate representation (IR);
-- traceable element, Claim, page, and output provenance.
-
-Two usage paths:
+NativePDF Structurer sits at the front of your ingestion pipeline and separates what can be extracted **deterministically with zero hallucination** from what genuinely needs **downstream VLM/OCR understanding**:
 
 ```text
 Digital-native PDF
-    -> NativePDF Structurer (structure, assets, reading order, provenance)
-    -> Markdown + images/tables + IR + provenance
-        |- Final document or RAG input when image semantics are not required
-        `- Optional VLM (descriptions, chart understanding, multimodal index)
-             -> Semantically enriched RAG ingestion and retrieval
+  └─▶ NativePDF Structurer (zero OCR · zero ML · deterministic geometry)
+        ├─▶ Clean prose & low-complexity pure-text tables ──▶ Direct to RAG chunking
+        └─▶ triage_manifest.json + unclipped PNGs + native text / CSV anchors
+              ├─▶ escalation_target: "visual_region"  ──▶ Exploded diagrams, CAD drawings, callouts
+              ├─▶ escalation_target: "table"          ──▶ Complex, merged, rotated, or graphical tables
+              └─▶ escalation_target: "scanned_page"   ──▶ Full-page raster / garbled-encoding pages
 ```
 
-The project uses PyMuPDF's native text, font, image, vector-path, and coordinate
-information to reconstruct reading order, heading hierarchy, tables, and visual
-regions. It does not require OCR, a GPU, Poppler, Ghostscript, or an external
-document service.
+| Content type | Default handling | Downstream `escalation_target` | Anti-hallucination anchor |
+| --- | --- | --- | --- |
+| Body prose, headings, figure captions | Native text with reconstructed reading order | *(none — direct to RAG)* | Source PDF text layer |
+| Simple pure-text tables (`--force-pure-text-table-to-markdown`, low merged-cell ratio) | Inline Markdown table + CSV | `"none"` | Native CSV (`tables/*.csv`) |
+| Complex, merged, rotated, or graphical tables | Auto-rotated PNG + CSV | `"table"` | Native CSV + rotation metadata |
+| Exploded diagrams, CAD drawings, source images, formulas | Unclipped composite PNG + inline quoted text | `"visual_region"` | `native_text_anchor` lines |
+| Full-page raster dividers or garbled-encoding pages | Reused full-page image or rendered fallback PNG | `"scanned_page"` *(supersedes child items)* | Page-level coverage & encoding metrics |
 
-For module boundaries, page-stage contracts, the Claim ownership model, and the
-extension workflow, see
-[`docs/architecture_EN.md`](docs/architecture_EN.md).
+Use it **standalone** when you only need clean Markdown, assets, and CSVs, or plug `triage_manifest.json` into **your own VLM/OCR router** to run multimodal prompts selectively and patch Markdown back using exact relative POSIX paths.
 
-## Highlights
+---
 
-- Page-level `PageRunContext` isolates mutable page state from document-level
-  configuration.
-- Stable element IDs support provenance for tables, images, vector regions, and
-  text.
-- Table detection combines native table detection, geometry fallback based on
-  rule lines, and screenshot output for complex tables.
-- Visual-region processing supports vector clusters, source images, connector
-  lines, native text inside figures, and separate render/sort bounding boxes.
-- Reading-order reconstruction supports rotated text, multiple columns, narrow
-  numbering columns, and a second spatial partitioning stage.
-- Minimal mode writes only Markdown and referenced assets by default.
-- Debug mode additionally writes IR, JSON, audit reports, and reading-order
-  overlays.
+## Key Capabilities
 
-## Output examples
+### Region Triage & Unclipped Segmentation
+- **Claim-based ownership arbitration**: Every text line, image, and vector drawing gets a stable page-local ID (`inventory.py`). Overlapping table, visual-region, source-image, and separator candidates resolve deterministically without duplicating content.
+- **Explicit grid-boundary verification**: Rejects skeleton-less, visually dominated fake tables from CAD outlines and exploded photos while preserving real graphical tables — whether their grid is stored in one multi-segment drawing or separate zero-thickness line drawings.
+- **Composite visual preservation**: Keeps connected bitmaps, vector callout lines, warning icons, embedded tables, and nearby labels intact as a single unclipped PNG via union `composite_structure_bbox` tracking.
+- **Unified `triage_manifest.json`**: Emitted by default even in minimal mode with explainable `escalation_target`, `escalation_priority`, `native_confidence`, `reason_codes`, deduplicated `superseded_by_page_escalation` flags, and relative POSIX paths matching Markdown links verbatim.
 
-The following images come directly from the first 60 pages of three manufacturer
-PDF regression runs. No OCR or model-based repair was applied. The repository
-keeps only a few converted assets to demonstrate the output form. The original
-content, graphics, and trademarks remain the property of their respective
-owners.
+### RAG-Ready Text & Reading Order
+- **Safe CJK radical normalization**: Normalizes Kangxi radicals (`U+2F00–U+2FD5`) and standalone CJK Radicals Supplement ideographs (`U+2E80–U+2EFF`, with font/context-aware `⼾ → 户/戶`) across both Markdown and CSVs without destructive full NFKC — keeping engineering symbols (`m²`, `℃`, `①`) intact.
+- **Minimal necessary Markdown escaping**: Escapes block-level triggers (stray `=`/`-` lines, leading `#`/`>`/fences, leading list markers inside figure quotes) and strict inline HTML `<tag>` syntax without mangling inline `=`, `_`, `-` in part numbers or math inequalities.
+- **Template & boilerplate hygiene**: Learns repeating header/footer bands across sampled pages to filter decorative vector noise and (optionally) strip repeating header/footer text; preserves physical `(Page N)` provenance on outline-named pages; attaches figure captions to both vector regions and source images; offers optional `--no-page-notes` and `--reflow-paragraphs`.
+- **Generic reading-order reconstruction**: Built on an extended GapTree spatial backend supporting rotated text, multi-column layouts, narrow numbering columns, local GapTree sorting inside visual regions (avoiding interleaved callout boxes), left-margin side-heading interleaving, and full-width horizontal rule vertical cut barriers.
 
-### Complex equipment diagrams and attached information
+### Fast, Clean & Deterministic
+- **Zero-orphan single-pass rendering**: Defers PNG and CSV disk writes until after Claim arbitration and Stage E/F so only surviving emitted outputs are rendered once — leaving zero unreferenced orphan files on disk.
+- **Spatial indexing & bounded memory**: Uses a lazy 64 pt 2D spatial grid (with oversized-rect overflow handling) in `PageInventory`, caches per-page endpoint marker grids, skips debug audit construction in minimal mode, and evicts per-page drawing caches as processing advances.
+- **Thread/process-clean `--workers`**: Zero module-level `global` state mutations in `pipeline.py`, enabling chunked multi-process execution (`--workers N`) with **byte-for-byte identical** Markdown and `triage_manifest.json` output.
+- **Full debug & audit trail**: Optional `--debug-output` emits `document_ir.json` (schema `0.2`), per-detector JSON records, human-readable audit reports, GapTree visual overlays, and page-stage contract checks.
 
-A service-manual diagram may combine raster images, vector outlines, connector
-lines, warning symbols, small parameter boxes, and native text. Connected
-objects are retained as a single visual region so they are not split into
-several out-of-order fragments in Markdown.
+---
+
+## Output Examples
+
+The images below come directly from deterministic regression runs across three manufacturer technical manuals (no OCR or model post-processing). Original graphics and trademarks belong to their respective owners.
+
+### Composite equipment diagram with callouts & parameter box
+Connected raster images, vector outlines, leader lines, warning icons, parameter frames, and labels stay grouped as one visual region instead of shattering into out-of-order fragments:
 
 <p align="center">
   <img src="docs/assets/examples/service-manual-composite-region.png"
-       alt="A complex service-manual diagram, connector lines, and parameter information preserved as one visual region"
+       alt="Complex service-manual diagram, connector lines, and parameter information preserved as one visual region"
        width="620">
 </p>
 
-### Separating tables from dimension drawings
-
-In a product selection manual, a regular table and an adjacent vector dimension
-drawing are routed to the table and visual-region channels independently. The
-table can provide a PNG for reading and a CSV for downstream processing, while
-the dimension drawing preserves its original spatial relationships.
+### Separating parameter tables from dimension drawings
+Structured tables and adjacent vector dimension drawings route cleanly to separate channels (PNG + CSV for tables, full vector PNG for dimension drawings):
 
 <table>
   <tr>
     <td width="56%" align="center">
       <img src="docs/assets/examples/product-manual-table.png"
-           alt="A parameter table extracted from a product manual">
+           alt="Parameter table extracted from a product manual">
     </td>
     <td width="44%" align="center">
       <img src="docs/assets/examples/product-manual-dimension-drawing.png"
-           alt="A product dimension drawing preserved separately from the table">
+           alt="Product dimension drawing preserved separately from the table">
     </td>
   </tr>
   <tr>
@@ -160,203 +95,154 @@ the dimension drawing preserves its original spatial relationships.
   </tr>
 </table>
 
-### Keeping a numbered diagram next to its explanation table
-
-Operation manuals often explain equipment interfaces with numbered callouts and
-then define the numbers in a following table. The project preserves the complete
-geometry of the numbered diagram and emits the explanation table immediately
-after it, which is useful for reading and RAG chunking.
+### Numbered interface diagram kept next to its index table
+Preserves diagram geometry and keeps the corresponding explanation table immediately below in reading order for coherent RAG chunking:
 
 <p align="center">
   <img src="docs/assets/examples/operation-manual-numbered-diagram.png"
-       alt="A numbered equipment diagram from an operation manual"
+       alt="Numbered equipment diagram from an operation manual"
        width="820">
 </p>
 
 <p align="center">
   <img src="docs/assets/examples/operation-manual-index-table.png"
-       alt="The explanation table corresponding to the numbered equipment diagram"
+       alt="Explanation table corresponding to the numbered equipment diagram"
        width="820">
 </p>
-
-For this type of content, Markdown normally retains the visual result, native
-text found inside the figure, and a link to the table data:
 
 ```markdown
 ![Page 17 Visual Region 1](visual_regions/page_017_visual_region_01.png)
 
-> **Text inside the figure (native PDF text)**
+> **图内文字（PDF原生文本）**
 > X100
 > X101 IN
 
 ### Table 1 (20 × 2)
+
 ![Page 17 Table 1](table_images_auto_rotated/page_017_table_01_rotated_+0.png)
+
 [CSV data](tables/page_017_table_01_rotated_+0.csv)
 ```
 
-## Changes in 0.1.1
+---
 
-- Resolve same-region and containment relationships before joining table
-  candidates, avoiding duplicated table data.
-- Let a complete geometry fallback replace all covered fragments. Join
-  complementary fragments only when they do not overlap and their row and
-  column boundaries align.
-- Preserve equal values in distinct spatial rows and record candidate-selection
-  reasons in debug output.
-- Keep the reading-order algorithm unchanged and use the
-  official PyMuPDF 2.2 release through `pymupdf-lite==2.2`, its core distribution
-  without the layout model. Compatibility with 1.x is no longer maintained.
+## Quick Start
 
-The official 2.2 release includes the coordinate fixes for `chars_in_rect()`
-and `row_has_bold()`, plus fixes for line breaks and hyphens in table Markdown
-export. Their runtime behavior has been verified; this project does not bundle
-patches to PyMuPDF. The upgrade may change table boundaries, headers, and text
-ownership. Regenerate and review existing conversions; these fixes do not
-guarantee that every table-detection issue is resolved.
-
-## Installation
-
-### Requirements
-
-- Python 3.12 or newer;
-- CI currently covers Python 3.12, 3.13, and 3.14; the local regression
-  baseline uses Python 3.12.13.
-
-| Component | Validated version | Purpose |
-|---|---:|---|
-| PyMuPDF (`pymupdf-lite`) | 2.2 | PDF text, images, drawings, tables, and rendering |
-| NumPy | 2.5.1 | Masks and geometry arrays |
-| OpenCV headless | 5.0.0.93 | Morphology and connected components |
-| Pillow | 12.3.0 | Image output and debug overlays |
-
-The project uses the official `pymupdf-lite` core distribution, still imported
-as `pymupdf` / `fitz`, without installing a layout model or ONNX Runtime.
-Table detection explicitly disables model-based layout analysis.
-
-> [!CAUTION]
-> Use a separate environment. Do not install `pymupdf`, `pymupdf-mid`, and
-> `pymupdf-lite` together: they provide the same core import modules and may
-> overwrite each other's files.
->
-> Install only `opencv-python-headless`. Do not install another OpenCV
-> distribution that provides the same `cv2` module, because the packages may
-> overwrite one another or introduce binary dependency conflicts.
-
-After downloading or cloning the source, enter the project root:
-
-```bash
-cd nativePDF-structurer
-```
-
-### Conda installation (recommended)
-
-```bash
-conda env create -f environment.yml
-conda activate nativePDF-structurer
-python -m nativePDF_structurer --help
-```
-
-### pip installation
-
-Installation in a new virtual environment is recommended:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate          # macOS / Linux
-# .venv\Scripts\Activate.ps1      # Windows PowerShell
-
-python -m pip install .
-nativePDF-structurer --help
-```
-
-For development, use an editable install with the validated dependency set:
-
-```bash
-python -m pip install -r requirements.txt
-python -m pip install -e . --no-deps
-```
-
-### Verify the installation
-
-```bash
-python -c "import nativePDF_structurer; print(nativePDF_structurer.__version__)"
-python -m nativePDF_structurer --help
-nativePDF-structurer --help
-```
-
-The commands should print source version `0.1.1` and display help through both
-the module entry point and the console script. The PyPI badge at the top shows
-the published PyPI version, which may differ from the current source version.
-
-### Run the tests
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-PyMuPDF has separate AGPL and commercial licensing terms. Before redistributing
-an application that includes this project, review the licensing requirements
-of PyMuPDF and the third-party components included in this repository.
-
-## Minimal run
-
+### Minimal run (Markdown + referenced assets + `triage_manifest.json`)
 ```bash
 python -m nativePDF_structurer input.pdf -o output/
 ```
 
-By default, the command writes the main Markdown document and its referenced
-images and CSV files. Page numbers are one-based:
-
+### Multi-process run on a page range (1-based)
 ```bash
-python -m nativePDF_structurer input.pdf \
-  -o output-debug/ \
-  --pages 1-60 \
-  --debug-output
+nativePDF-structurer input.pdf -o output/ --pages 1-60 --workers 4
 ```
 
-Common options:
-
-```text
---pages SPEC                         Select pages, for example 1-20,24,28
---debug-output                       Write IR, JSON, reports, and debug images
---heading-detection / --no-heading-detection
---font-heading-inference / --no-font-heading-inference
---table-header-detection / --no-table-header-detection
---keep-header-text / --no-keep-header-text
---formula-detection / --no-formula-detection
---formula-output MODE                  Formula output: image (default), latex, or hybrid
---pdf-outline-heading-assignment / --no-pdf-outline-heading-assignment
---force-pure-text-table-to-markdown / --no-force-pure-text-table-to-markdown
+### RAG-clean prose & inline simple tables
+```bash
+nativePDF-structurer input.pdf -o output/ \
+  --no-page-notes \
+  --reflow-paragraphs \
+  --force-pure-text-table-to-markdown \
+  --table-header-detection \
+  --workers 4
 ```
 
-Formulas are rendered as PNG by default to avoid rewriting complex fractions,
-scripts, and mixed-font expressions incorrectly. With
-`--formula-output latex` or `--formula-output hybrid`, the parser emits a
-Markdown math block only when the native text layer can be clearly linearized;
-ambiguous equations fall back to PNG. This path does not guarantee exact
-mathematical semantics or typography. Rendering `$$ ... $$` requires MathJax or
-KaTeX in the downstream Markdown viewer. No LaTeX compiler or additional Python
-math package is required.
+### Debug & audit mode (IR `0.2`, JSON ledgers, reports, GapTree overlays)
+```bash
+nativePDF-structurer input.pdf -o output-debug/ --pages 1-60 --debug-output
+```
 
-## Output layout
+### CLI Options
 
-Minimal mode normally produces:
+| Flag | Default | Description |
+| --- | :---: | --- |
+| `-o, --output DIR` | *(required)* | Output directory (absolute or relative) |
+| `--pages SPEC` | all pages | One-based pages/ranges, e.g. `1-20,24,28` |
+| `--workers N` | `1` | Number of page-level worker processes (`>= 1`) |
+| `--debug-output / --no-debug-output` | `off` | Emit `document_ir.json`, JSON records, reports, and GapTree overlays |
+| `--triage-manifest / --no-triage-manifest` | `on` | Write `triage_manifest.json` for downstream VLM/OCR routing |
+| `--strip-header-footer-text / --no-strip-header-footer-text` | `on` | Exclude text inside confirmed repeating header/footer bands |
+| `--keep-header-text / --no-keep-header-text` | `off` | Retain matched page-header text explicitly in Markdown |
+| `--include-page-number-in-title / --no-include-page-number-in-title` | `on` | Append physical `(Page N)` provenance to outline-named page titles |
+| `--page-notes / --no-page-notes` | `on` | Emit explanatory note blockquotes on pages with tables/visual regions |
+| `--reflow-paragraphs / --no-reflow-paragraphs` | `off` | Join wrapped prose lines into natural paragraphs instead of hard line breaks |
+| `--heading-detection / --no-heading-detection` | `on` | Enable outline/text heading handling |
+| `--pdf-outline-heading-assignment / --no-pdf-outline-heading-assignment` | `on` | Map matching PDF outline entries to Markdown headings |
+| `--font-heading-inference / --no-font-heading-inference` | `off` | Enable document-wide font-size heading inference |
+| `--force-pure-text-table-to-markdown / --no-force-pure-text-table-to-markdown` | `off` | Emit pure-text tables inline as Markdown regardless of cell count |
+| `--table-header-detection / --no-table-header-detection` | `off` | Enable header-row formatting for pure-text Markdown tables |
+| `--formula-detection / --no-formula-detection` | `on` | Detect display equations and capture them separately |
+| `--formula-output {image,latex,hybrid}` | `image` | Equation mode: PNG (`image`), conservative native `latex`, or `hybrid` |
+
+> [!NOTE]
+> Display formulas render as PNG by default to avoid mangling complex fractions, scripts, or mixed math fonts. `--formula-output latex` and `hybrid` conservatively linearize only unambiguous native-text expressions and fall back to PNG otherwise; rendering emitted `$$ ... $$` blocks requires MathJax or KaTeX downstream.
+
+---
+
+## Output Layout & Triage Manifest
+
+Minimal mode writes only surviving, referenced artifacts (zero orphan files):
 
 ```text
 output/
 ├── document_with_reflowed_text_and_tables.md
-├── source_images/
-├── visual_regions/
-├── tables/
-└── formula_images/       # Created when equation processing is enabled
+├── triage_manifest.json              # Unified page/region routing manifest (--triage-manifest)
+├── tables/                           # UTF-8 BOM CSV files (rotated upright when needed)
+├── table_images_auto_rotated/        # Auto-rotated table PNG screenshots
+├── visual_regions/                   # Composite vector/mixed visual region PNGs
+├── source_images/                    # Copied or rendered raster source images
+├── formula_images/                   # Created when formula detection emits PNGs
+└── scanned_pages/                    # Created only when a scanned page needs a fallback full-page PNG
 ```
 
-Debug mode additionally produces:
+Debug mode (`--debug-output`) additionally emits `document_ir.json` (`schema_version = "0.2"`), detector/Claim JSON records (`pages_with_text_reflow.json`, `tables_with_rotation.json`, `visual_regions.json`, `source_images.json`, `detector_claims.json`, etc.), Markdown audit reports, and `gaptree_debug/` reading-order overlays.
 
-- `document_ir.json`;
-- page, table, image, visual-region, and Claim JSON records;
-- header/footer, heading, figure-caption, rule-line, and conflict reports;
-- reading-order debug images and page-contract records.
+### `triage_manifest.json` example
+Every `asset_path` and `csv_path` is a POSIX path relative to the output directory matching Markdown links verbatim (regardless of whether `-o` is absolute or relative):
+
+```json
+{
+  "schema": "nativePDF-structurer/triage-manifest",
+  "schema_version": "0.1",
+  "markdown_path": "document_with_reflowed_text_and_tables.md",
+  "summary": {
+    "page_count": 60,
+    "scanned_page_count": 2,
+    "active_escalation_count": 163,
+    "superseded_item_count": 2
+  },
+  "pages": [
+    {
+      "page_number": 3,
+      "page_kind": "scanned_page",
+      "needs_ocr": true,
+      "escalation_target": "scanned_page",
+      "escalation_priority": "high",
+      "native_confidence": 0.05,
+      "reason_codes": ["full_page_raster_no_text"],
+      "asset_path": "source_images/page_003_composite_01.png",
+      "asset_source": "reused_full_page_asset",
+      "item_ids": ["page#3", "page#3:source_image#1"]
+    }
+  ],
+  "items": [
+    {
+      "item_id": "page#3:source_image#1",
+      "page_number": 3,
+      "kind": "source_image",
+      "escalation_target": "none",
+      "superseded_by_page_escalation": true,
+      "superseded_by_item_id": "page#3",
+      "asset_path": "source_images/page_003_composite_01.png"
+    }
+  ]
+}
+```
+
+When a page is escalated as `scanned_page`, all child region items on that page are automatically marked `superseded_by_page_escalation: true` so a downstream router never sends the same page to a VLM twice.
+
+---
 
 ## Python API
 
@@ -369,65 +255,100 @@ config = RunConfig(
     source_pdf=Path("input.pdf"),
     output_dir=Path("output"),
     pages=(1, 2, 3),
+    workers=4,
+    emit_triage_manifest=True,
+    strip_header_footer_text=True,
+    emit_page_notes=False,
+    reflow_paragraphs=True,
     debug_output=False,
 )
 result = run(config)
-print(result.summary)
+print(result.summary["triage_summary"])
+print(len(result.triage_manifest["items"]))
 ```
 
-## Scope and limitations
+---
 
-The input must be a digital-native PDF containing a readable text layer, image
-objects, or vector paths.
+## Installation
 
-The project does not guarantee direct recovery of:
+### Requirements
+- **Python 3.12+** (CI tested on **3.12, 3.13, and 3.14**; local regression baseline: Python 3.12.13)
+- Uses the official model-free **`pymupdf-lite==2.2`** core package (no layout ML model, no ONNX Runtime)
 
-- scanned-only PDFs or damaged text layers;
-- text that requires OCR;
-- tasks that require a model to understand equipment, actions, faults, or other
-  semantics shown in images;
-- complex layout relationships that depend heavily on semantic models;
-- table boundaries already lost by the native table detector.
+| Component | Validated version | Role |
+| --- | ---: | --- |
+| PyMuPDF (`pymupdf-lite`) | `2.2` | Native text, images, drawings, tables, and rendering |
+| NumPy | `2.5.1` | Masks and geometric arrays |
+| OpenCV headless | `5.0.0.93` | Morphology and connected components |
+| Pillow | `12.3.0` | Image output and debug overlays |
 
-## Output regression verification
+> [!CAUTION]
+> Install in a dedicated environment. Do **not** mix `pymupdf`, `pymupdf-mid`, and `pymupdf-lite`, and install **only** `opencv-python-headless` (avoid mixing other `cv2` wheels) to prevent module-file collisions.
 
-A generic output-manifest tool is included for comparing file paths, sizes, and
-SHA-256 hashes:
-
+### Conda (recommended)
 ```bash
-python -m nativePDF_structurer.regression_manifest create \
-  output manifest.json
-
-python -m nativePDF_structurer.regression_manifest verify \
-  output manifest.json
+git clone https://github.com/crunz-ailab/nativePDF-structurer.git
+cd nativePDF-structurer
+conda env create -f environment.yml
+conda activate nativePDF-structurer
+python -m nativePDF_structurer --help
 ```
 
-## License
+### pip
+```bash
+python -m venv .venv
+source .venv/bin/activate          # macOS / Linux
+# .venv\Scripts\Activate.ps1      # Windows PowerShell
 
-Except for third-party content explicitly identified below, the original code
-in this project is licensed under the
-[Apache License 2.0](LICENSE). The license permits use, modification, and
-redistribution and includes an explicit patent grant.
+python -m pip install .
+nativePDF-structurer --help
+```
 
-Important license boundaries:
+For development (editable install with pinned validated dependencies):
+```bash
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps
+```
 
-- the bundled GapTree implementation remains under its original MIT License;
-- PyMuPDF is an external runtime dependency dual licensed under AGPL-3.0 or an
-  Artifex commercial license;
-- manufacturer-document examples in `docs/assets/examples/` are not relicensed
-  under Apache-2.0.
+### Verify & Run Tests
+```bash
+python -c "import nativePDF_structurer; print(nativePDF_structurer.__version__)"  # 0.1.1
+python -m unittest discover -s tests -v                                            # 236 tests
+```
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete notice.
-Licensing this project under Apache-2.0 does not remove the license obligations
-of PyMuPDF or any other third-party component.
+---
 
-## Acknowledgements
+## Performance & Recent Updates
 
-The reading-order processing in this project was inspired by the
-[GapTree Sort Algorithm](https://github.com/hiroi-sora/GapTree_Sort_Algorithm)
-and is based on the open-source GapTree implementation by hiroi-sora. It is
-extended here to order native PDF text, tables, images, and vector regions in a
-shared document pipeline. Many thanks to the author for publishing this clear
-and practical layout-sorting approach and implementation. The MIT license for
-the third-party code is retained in
-[`nativePDF_structurer/_vendor/GapTree_LICENSE.txt`](nativePDF_structurer/_vendor/GapTree_LICENSE.txt).
+In the current `main` branch (PyMuPDF `2.2`, zero-OCR Native-First release):
+- **Triage & Segmentation**: Added `triage_manifest.json` (`triage.py`), IR schema `0.2`, explicit grid-boundary evidence (`evaluate_table_grid_evidence`, covering both multi-segment and separate zero-thickness line grids), fake CAD/exploded-table rejection, and full `composite_structure_bbox` preservation.
+- **RAG Text Hygiene & Reading Order**: Added safe CJK Kangxi radical normalization and minimal Markdown escaping (`text_normalization.py`), header/footer text stripping, outline page provenance `(Page N)`, source-image figure captions, `--no-page-notes`, `--reflow-paragraphs`, local visual GapTree ordering, left-margin side-heading interleaving, and full-width horizontal rule cut barriers.
+- **Speed & Output Hygiene**: Deferred single-pass rendering eliminated **100% of orphan asset files** (`136 → 0` across a 180-page 3-manual benchmark); lazy 2D spatial indexing accelerated rule preclassification by up to **5.5×**; removing module globals enabled `--workers 4` multiprocessing (**3.17×** end-to-end speedup with byte-identical output).
+- **PyMuPDF 2.2 Baseline**: Upgraded to `pymupdf-lite==2.2` (dropping 1.x compatibility) with deterministic table candidate deduplication and complementary fragment merging.
+
+For detailed module boundaries, page-stage contracts, and the Claim ownership model, see [`docs/architecture_EN.md`](docs/architecture_EN.md).
+
+---
+
+## Scope & Non-Goals
+
+NativePDF Structurer is optimized for **large digital-native technical PDFs** with intact text layers and vector/image objects. By design, it does **not**:
+- run OCR on scanned-only PDFs or recover corrupted text encodings (it flags them as `scanned_page` with a full-page PNG for your downstream OCR/VLM);
+- embed ML/VLM inference, describe image semantics, or classify faults/equipment visually;
+- target complex academic-paper LaTeX equation reconstruction, citation graphs, or specialized two-column paper templates. For short papers requiring model-based OCR or formula recovery, tools such as [MinerU](https://github.com/opendatalab/MinerU) are usually a better fit.
+
+### Output Regression Verification
+Compare output directories deterministically by relative path, size, and SHA-256:
+```bash
+python -m nativePDF_structurer.regression_manifest create output manifest.json
+python -m nativePDF_structurer.regression_manifest verify output manifest.json
+```
+
+---
+
+## License & Acknowledgements
+
+Original code is licensed under [Apache License 2.0](LICENSE). Note the third-party boundaries detailed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md):
+- **GapTree** (`nativePDF_structurer/_vendor/gap_tree.py`): MIT License ([`GapTree_LICENSE.txt`](nativePDF_structurer/_vendor/GapTree_LICENSE.txt)). Reading-order sorting is inspired by and built upon hiroi-sora's open-source [GapTree Sort Algorithm](https://github.com/hiroi-sora/GapTree_Sort_Algorithm).
+- **PyMuPDF** (`pymupdf-lite`): External runtime dependency dual-licensed under AGPL-3.0 or an Artifex commercial license. Review its license before redistributing applications built on this project.
+- **Example assets** (`docs/assets/examples/`): Manufacturer manual excerpts used strictly for illustration; not relicensed under Apache-2.0.
