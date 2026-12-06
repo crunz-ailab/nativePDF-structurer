@@ -40,7 +40,7 @@ Key invariants:
 
 from __future__ import annotations
 
-import fitz
+import pymupdf as fitz
 from collections import Counter, defaultdict
 from ._vendor.gap_tree import GapTree
 

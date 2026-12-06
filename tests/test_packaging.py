@@ -67,17 +67,51 @@ class PackagingMetadataTests(unittest.TestCase):
         self.assertNotRegex(requirements, r"(?m)^opencv-python==")
 
     def test_pdf_engine_uses_the_pinned_model_free_distribution(self) -> None:
-        """固定核心发行包，避免安装方式不同而引入布局模型。
+        """保持无模型核心发行包约束，同时在参考锁文件中固定验证版本。
 
-        Pin the core distribution so installation does not add a layout model.
+        Require the model-free ``pymupdf-lite`` distribution in package
+        metadata with a compatible 2.x range, and keep the exact validated pin
+        in reference lock files.
         """
         pyproject = tomllib.loads(
             (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
         )
-        engine = "pymupdf-lite==2.2"
-        self.assertIn(engine, pyproject["project"]["dependencies"])
+        dependencies = pyproject["project"]["dependencies"]
+        self.assertIn("pymupdf-lite>=2.2,<3", dependencies)
+        dep_names = {_package_name(item) for item in dependencies}
+        self.assertNotIn("pymupdf", dep_names)
+        self.assertNotIn("pymupdf-mid", dep_names)
+        pinned_engine = "pymupdf-lite==2.2"
         for filename in ("requirements.txt", "environment.yml"):
-            self.assertIn(engine, (PROJECT_DIR / filename).read_text(encoding="utf-8"))
+            self.assertIn(
+                pinned_engine,
+                (PROJECT_DIR / filename).read_text(encoding="utf-8"),
+            )
+
+    def test_no_deprecated_fitz_imports_remain(self) -> None:
+        """Ensure modules and tests import ``pymupdf`` directly without warnings."""
+        for folder in ("nativePDF_structurer", "tests"):
+            for path in sorted((PROJECT_DIR / folder).rglob("*.py")):
+                if "__pycache__" in path.parts:
+                    continue
+                tree = ast.parse(
+                    path.read_text(encoding="utf-8"),
+                    filename=str(path),
+                )
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertNotEqual(
+                                alias.name,
+                                "fitz",
+                                f"deprecated `import fitz` in {path.name}",
+                            )
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertNotEqual(
+                            node.module,
+                            "fitz",
+                            f"deprecated `from fitz` in {path.name}",
+                        )
 
     def test_license_metadata_and_notice_files_are_complete(self) -> None:
         pyproject = tomllib.loads(

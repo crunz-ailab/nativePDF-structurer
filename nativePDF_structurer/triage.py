@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import rect_area
 

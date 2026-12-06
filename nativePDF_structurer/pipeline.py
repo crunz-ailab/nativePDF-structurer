@@ -45,7 +45,7 @@ from typing import Any, Callable
 import json
 import time
 
-import fitz
+import pymupdf as fitz
 
 from .page_context import PageRunContext
 from .page_contract import PageStage

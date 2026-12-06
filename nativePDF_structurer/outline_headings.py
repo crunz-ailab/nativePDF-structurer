@@ -17,7 +17,7 @@ import re
 import unicodedata
 from collections import defaultdict
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import rect_area, union_rects
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.rule_bands import (
     detect_rule_line_framework_bbox,

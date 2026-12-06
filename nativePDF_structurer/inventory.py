@@ -29,7 +29,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import math
 
-import fitz
+import pymupdf as fitz
 
 from .claims import CLAIM_DETECTOR_PRIORITY, claim_effective_priority
 from .geometry import drawing_item_bbox, rect_area, rect_center, union_rects

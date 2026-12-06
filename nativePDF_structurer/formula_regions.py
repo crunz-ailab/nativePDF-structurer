@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import union_rects
 from .visual_assets import build_top_sort_bbox

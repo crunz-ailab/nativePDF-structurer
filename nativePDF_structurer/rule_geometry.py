@@ -17,7 +17,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import AxisRect
 from .inventory import PageInventory

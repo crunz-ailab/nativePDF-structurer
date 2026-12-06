@@ -7,7 +7,7 @@ import types
 import unittest
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.config import RunConfig
 from nativePDF_structurer.inventory import PageInventory

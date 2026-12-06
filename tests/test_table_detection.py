@@ -6,7 +6,7 @@ import ast
 import inspect
 from unittest.mock import Mock
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.inventory import PageInventory
 from nativePDF_structurer.table_detection import (

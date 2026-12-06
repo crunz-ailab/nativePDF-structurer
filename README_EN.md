@@ -273,7 +273,7 @@ print(len(result.triage_manifest["items"]))
 
 ### Requirements
 - **Python 3.12+** (CI tested on **3.12, 3.13, and 3.14**; local regression baseline: Python 3.12.13)
-- Uses the official model-free **`pymupdf-lite==2.2`** core package (no layout ML model, no ONNX Runtime)
+- Uses the official model-free **`pymupdf-lite>=2.2,<3`** core package (reference lock files pin the validated `pymupdf-lite==2.2` baseline; no layout ML model or ONNX Runtime)
 
 | Component | Validated version | Role |
 | --- | ---: | --- |
@@ -312,19 +312,19 @@ python -m pip install -e . --no-deps
 
 ### Verify & Run Tests
 ```bash
-python -c "import nativePDF_structurer; print(nativePDF_structurer.__version__)"  # 0.1.1
-python -m unittest discover -s tests -v                                            # 236 tests
+python -c "import nativePDF_structurer; print(nativePDF_structurer.__version__)"  # 0.2.0
+python -m unittest discover -s tests -v                                            # 237 tests
 ```
 
 ---
 
-## Performance & Recent Updates
+## v0.2.0 Highlights & Performance
 
-In the current `main` branch (PyMuPDF `2.2`, zero-OCR Native-First release):
+Current release **`0.2.0`** (PyMuPDF `2.2` model-free baseline):
 - **Triage & Segmentation**: Added `triage_manifest.json` (`triage.py`), IR schema `0.2`, explicit grid-boundary evidence (`evaluate_table_grid_evidence`, covering both multi-segment and separate zero-thickness line grids), fake CAD/exploded-table rejection, and full `composite_structure_bbox` preservation.
 - **RAG Text Hygiene & Reading Order**: Added safe CJK Kangxi radical normalization and minimal Markdown escaping (`text_normalization.py`), header/footer text stripping, outline page provenance `(Page N)`, source-image figure captions, `--no-page-notes`, `--reflow-paragraphs`, local visual GapTree ordering, left-margin side-heading interleaving, and full-width horizontal rule cut barriers.
 - **Speed & Output Hygiene**: Deferred single-pass rendering eliminated **100% of orphan asset files** (`136 → 0` across a 180-page 3-manual benchmark); lazy 2D spatial indexing accelerated rule preclassification by up to **5.5×**; removing module globals enabled `--workers 4` multiprocessing (**3.17×** end-to-end speedup with byte-identical output).
-- **PyMuPDF 2.2 Baseline**: Upgraded to `pymupdf-lite==2.2` (dropping 1.x compatibility) with deterministic table candidate deduplication and complementary fragment merging.
+- **PyMuPDF 2.2 Baseline & Packaging Cleanup**: Relaxed `pyproject.toml` to `pymupdf-lite>=2.2,<3` (keeping `==2.2` in pinned reference lock files, dropping 1.x compatibility), migrated all imports to `pymupdf` to eliminate `fitz` deprecation warnings, and retained deterministic table candidate deduplication and complementary fragment merging.
 
 For detailed module boundaries, page-stage contracts, and the Claim ownership model, see [`docs/architecture_EN.md`](docs/architecture_EN.md).
 

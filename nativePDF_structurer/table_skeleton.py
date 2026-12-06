@@ -29,7 +29,7 @@ from __future__ import annotations
 import heapq
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-import fitz
+import pymupdf as fitz
 
 from .geometry import as_fitz_rect
 from .inventory import PageInventory

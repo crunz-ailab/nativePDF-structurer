@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.rule_preclassification import (
     build_preclassified_text_separator_outputs,

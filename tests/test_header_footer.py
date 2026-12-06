@@ -3,7 +3,7 @@ from __future__ import annotations
 import types
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.header_footer import (
     extract_header_footer_candidates,

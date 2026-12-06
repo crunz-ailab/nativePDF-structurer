@@ -44,7 +44,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import rect_area
 from .visual_assets import extract_source_image_blocks

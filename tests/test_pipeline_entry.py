@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.config import ParseRunContext, RunConfig
 from nativePDF_structurer.pipeline import run

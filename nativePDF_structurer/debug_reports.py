@@ -23,7 +23,7 @@ from collections import Counter, defaultdict
 
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 from PIL import Image, ImageDraw
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import re
 import unittest
-import fitz
+import pymupdf as fitz
 from nativePDF_structurer.figure_captions import classify_figure_caption_roles
 
 class FigureCaptionTests(unittest.TestCase):

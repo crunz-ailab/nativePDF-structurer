@@ -4,7 +4,7 @@ import types
 import unittest
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.table_output import (
     emit_table_candidate,

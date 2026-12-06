@@ -12,7 +12,7 @@ page-specific thresholds, or ownership decisions.
 
 from __future__ import annotations
 
-import fitz
+import pymupdf as fitz
 from typing import NamedTuple
 
 

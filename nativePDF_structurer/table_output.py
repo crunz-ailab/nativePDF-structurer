@@ -32,7 +32,7 @@ from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 from PIL import Image
 
 from .geometry import rect_center

@@ -22,7 +22,7 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Callable
 
-import fitz
+import pymupdf as fitz
 
 from .outline_headings import (
     assign_pdf_outline_entries_to_lines,

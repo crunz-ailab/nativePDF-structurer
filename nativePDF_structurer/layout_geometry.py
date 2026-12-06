@@ -32,7 +32,7 @@ import json
 import math
 import statistics
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import rect_area, rect_center, union_rects
 from .heading_detection import (

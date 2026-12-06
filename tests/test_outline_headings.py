@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.outline_headings import (
     assign_pdf_outline_entries_to_lines,

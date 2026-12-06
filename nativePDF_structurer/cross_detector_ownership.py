@@ -43,7 +43,7 @@ from pathlib import Path
 import statistics
 from typing import Any, Callable
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import rect_area, union_rects
 from .inventory import PageInventory

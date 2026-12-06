@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nativePDF-structurer"
-version = "0.1.1"
-description = "A zero-OCR, zero-model structurer for digital-native PDFs"
+version = "0.2.0"
+description = "A deterministic, zero-OCR, zero-model Native-First PDF structuring and region-triage frontend for RAG and selective VLM routing"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = [
@@ -13,20 +13,42 @@ license-files = [
   "THIRD_PARTY_NOTICES.md",
   "nativePDF_structurer/_vendor/GapTree_LICENSE.txt",
 ]
+authors = [
+  { name = "crunz-ailab" },
+]
+keywords = [
+  "pdf",
+  "markdown",
+  "rag",
+  "document-parsing",
+  "pymupdf",
+  "triage",
+  "table-extraction",
+  "reading-order",
+]
 requires-python = ">=3.12"
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
   "Topic :: Text Processing :: Markup",
+  "Topic :: Text Processing :: Markup :: Markdown",
 ]
 dependencies = [
-  "pymupdf-lite==2.2",
+  "pymupdf-lite>=2.2,<3",
   "numpy>=1.24,<3",
   "opencv-python-headless>=4.8,<6",
   "Pillow>=10,<13",
 ]
+
+[project.urls]
+Homepage = "https://github.com/crunz-ailab/nativePDF-structurer"
+Repository = "https://github.com/crunz-ailab/nativePDF-structurer"
+Issues = "https://github.com/crunz-ailab/nativePDF-structurer/issues"
+Documentation = "https://github.com/crunz-ailab/nativePDF-structurer/blob/main/docs/architecture.md"
 
 [project.scripts]
 nativePDF-structurer = "nativePDF_structurer.cli:main"

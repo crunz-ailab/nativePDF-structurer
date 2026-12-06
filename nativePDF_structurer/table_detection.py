@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import cv2
-import fitz
+import pymupdf as fitz
 import numpy as np
 
 from .geometry import rect_area, rect_center

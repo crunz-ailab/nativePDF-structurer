@@ -17,7 +17,7 @@ from __future__ import annotations
 import statistics
 from collections.abc import Callable
 
-import fitz
+import pymupdf as fitz
 
 
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.table_structure import extract_geometry_table_data
 

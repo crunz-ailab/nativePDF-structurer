@@ -273,7 +273,7 @@ print(len(result.triage_manifest["items"]))
 
 ### 环境要求
 - **Python 3.12+**（CI 覆盖 **3.12、3.13 和 3.14**；本地回归基线为 Python 3.12.13）
-- 使用官方无模型核心包 **`pymupdf-lite==2.2`**（不安装布局模型或 ONNX Runtime）
+- 使用官方无模型核心包 **`pymupdf-lite>=2.2,<3`**（`requirements.txt` / `environment.yml` 锁定已验证基线 `pymupdf-lite==2.2`，不安装布局模型或 ONNX Runtime）
 
 | 组件 | 验证版本 | 用途 |
 | --- | ---: | --- |
@@ -312,19 +312,19 @@ python -m pip install -e . --no-deps
 
 ### 验证安装与运行测试
 ```bash
-python -c "import nativePDF_structurer; print(nativePDF_structurer.__version__)"  # 0.1.1
-python -m unittest discover -s tests -v                                            # 236 个单元测试
+python -c "import nativePDF_structurer; print(nativePDF_structurer.__version__)"  # 0.2.0
+python -m unittest discover -s tests -v                                            # 237 个单元测试
 ```
 
 ---
 
-## 近期更新与性能表现
+## v0.2.0 更新与性能表现
 
-当前 `main` 分支（基于 PyMuPDF `2.2`，源码版本 `0.1.1`）：
+当前版本 **`0.2.0`**（基于 PyMuPDF `2.2` 无模型核心包）：
 - **分流清单与切分保真**：新增 `triage_manifest.json`（`triage.py`）与 IR schema `0.2`；引入基于闭区间相交与共线覆盖的显式网格边界校验（`evaluate_table_grid_evidence`，同时兼容单多线段网格与独立零厚度线段网格），拦截 CAD/爆炸图稀疏假表并保住复合视觉区完整 `composite_structure_bbox`。
 - **RAG 文本治理与阅读顺序**：新增康熙部首精准规范化与最小必要 Markdown 转义（`text_normalization.py`）、重复页眉/页脚文本剔除、大纲页物理页码 `(Page N)`、原图图题归属、`--no-page-notes`、`--reflow-paragraphs`、视觉区局部 GapTree 排序、左窄栏小标题交错重排以及全宽水平线垂直切分屏障。
 - **提速降内存与输出卫生**：延迟单次写盘在 3 份工业手册（共 180 页）回归基准上将孤儿文件从 **136 个清零至 0**；惰性 2D 空间网格索引让规则带预分类最高提速 **5.5×**；消除模块级全局变量后支持 `--workers 4` 多进程并行（端到端提速 **3.17×**，输出逐字节一致）。
-- **PyMuPDF 2.2 基线**：固定使用官方 `pymupdf-lite==2.2`（不再维护 1.x 兼容），结合确定性表格候选去重与互补片段拼接。
+- **PyMuPDF 2.2 基线与工程清理**：`pyproject.toml` 声明兼容范围 `pymupdf-lite>=2.2,<3`（参考锁文件固定已验证版本 `2.2`，不再维护 1.x 兼容），全包迁移至 `import pymupdf` 消除弃用警告，并包含确定性表格候选去重与互补片段拼接。
 
 完整模块边界、页面阶段契约与 Claim 所有权模型见 [`docs/architecture.md`](docs/architecture.md)。
 

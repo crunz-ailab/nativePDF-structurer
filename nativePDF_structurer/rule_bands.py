@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-import fitz
+import pymupdf as fitz
 
 from .geometry import rect_area, rect_center
 from .inventory import PageInventory

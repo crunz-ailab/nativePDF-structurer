@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import fitz
+import pymupdf as fitz
 
 from .claims import create_claim_manifest
 from .geometry import as_fitz_rect, rect_area, rect_center, union_rects

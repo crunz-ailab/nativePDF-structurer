@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.page_reflow import (
     append_reflowed_text_to_markdown,

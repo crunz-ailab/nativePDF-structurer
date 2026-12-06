@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 
-import fitz
+import pymupdf as fitz
 
 from .markdown_formatter import format_sorted_lines_as_markdown
 

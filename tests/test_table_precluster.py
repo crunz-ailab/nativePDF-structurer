@@ -3,7 +3,7 @@ from __future__ import annotations
 import types
 import unittest
 
-import fitz
+import pymupdf as fitz
 
 from nativePDF_structurer.inventory import PageInventory
 from nativePDF_structurer.table_detection import (

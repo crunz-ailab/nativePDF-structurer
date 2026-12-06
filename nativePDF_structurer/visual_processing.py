@@ -46,7 +46,7 @@ from pathlib import Path
 import math
 import time
 
-import fitz
+import pymupdf as fitz
 
 from .claims import create_claim_manifest
 from .formula_regions import EQUATION_NUMBER_PATTERN

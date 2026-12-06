@@ -14,7 +14,7 @@ structural element owners.
 
 from __future__ import annotations
 
-import fitz
+import pymupdf as fitz
 
 from .claims import CLAIM_DETECTOR_PRIORITY
 from .geometry import rect_area
