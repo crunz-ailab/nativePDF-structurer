@@ -51,7 +51,7 @@ NativePDF Structurer 定位在文档入库流水线的最前端，将**可零幻
 ### 面向 RAG 的文本治理与阅读顺序
 - **康熙部首安全规范化**：精准规范化康熙部首区（`U+2F00–U+2FD5`）和部首补充区独立汉字（`U+2E80–U+2EFF`，含基于字体/上下文的 `⼾ → 户/戶`），同时覆盖 Markdown 与 CSV；不做全量 NFKC，完好保留 `m²`、`℃`、`①` 等工程符号。
 - **Markdown 最小必要转义**：仅转义块级行首触发器（整行 `=`/`-`、行首 `#`/`>`/代码围栏、图内引用行首列表符号）与严格行内 HTML `<tag>`，不盲目转义型号中的 `=`、`_`、`-` 或数学不等式。
-- **模板与噪声过滤**：跨采样页学习重复页眉页尾模板，过滤装饰矢量并默认剔除重复页眉/页脚文本；大纲命名页默认追加物理 `(Page N)` 来源定位；图题识别同时覆盖矢量视觉区与原始图片；可选 `--no-page-notes` 与 `--reflow-paragraphs`。
+- **页眉页脚与印刷页码治理**：按页面尺寸分桶并执行**全书确定性分层奇偶配对采样**（与 `--pages` 子区间及 `--workers` 无关，支持灰色地带自适应二次补采）；页眉/页尾对称提取位图与合并相邻矢量碎片，结合奇偶页分桶、单对象页眉非标题护栏与精确图片外框排除；同步学习受控的小字号重复文字与顺序印刷页码模板（支持阿拉伯数字、罗马数字、章-页号及混排内嵌页码），默认剔除噪声并通过 `--page-number-output {json,field,inline}` 控制印刷页码输出（默认 `json`，仅写入 JSON 元数据）。大纲命名页默认追加物理 `(Page N)` 来源定位；图题识别同时覆盖矢量视觉区与原始图片；可选 `--no-page-notes` 与 `--reflow-paragraphs`。
 - **通用阅读顺序重建**：基于扩展 GapTree 空间后端，支持旋转文字、多栏、窄编号列、视觉区内部局部 GapTree 排序（防止左右标注框逐行交错）、左窄栏小标题与右正文交错重排，以及全宽水平分割线作为垂直切分屏障。
 
 ### 轻量、高效与确定性
@@ -164,6 +164,7 @@ nativePDF-structurer input.pdf -o output-debug/ --pages 1-60 --debug-output
 | `--triage-manifest / --no-triage-manifest` | `开启` | 输出面向下游 VLM/OCR 路由的 `triage_manifest.json` |
 | `--strip-header-footer-text / --no-strip-header-footer-text` | `开启` | 剔除已确认重复页眉/页脚带内的文字 |
 | `--keep-header-text / --no-keep-header-text` | `关闭` | 在 Markdown 中显式保留命中的页眉文字 |
+| `--page-number-output {json,field,inline}` | `json` | 印刷页码输出模式：`json`（默认，仅写入 JSON 元数据）、`field`（Markdown 独立行 `页码:<值>`）或 `inline`（Markdown 正文流原位保留页码行，仍清理页尾文字） |
 | `--include-page-number-in-title / --no-include-page-number-in-title` | `开启` | 为大纲命名页标题追加物理 `(Page N)` 来源标注 |
 | `--page-notes / --no-page-notes` | `开启` | 在含表格/视觉区的页面顶部输出固定说明 blockquote |
 | `--reflow-paragraphs / --no-reflow-paragraphs` | `关闭` | 将逐行硬换行合并为自然段落 |
@@ -215,6 +216,7 @@ output/
   "pages": [
     {
       "page_number": 3,
+      "printed_page_number": "1",
       "page_kind": "scanned_page",
       "needs_ocr": true,
       "escalation_target": "scanned_page",
@@ -240,7 +242,7 @@ output/
 }
 ```
 
-当整页被升级为 `scanned_page` 时，该页内的所有子区域项会自动标记 `superseded_by_page_escalation: true`，避免下游路由器将同一页重复送给 VLM。
+当整页被升级为 `scanned_page` 时，该页内的所有子区域项会自动标记 `superseded_by_page_escalation: true`，避免下游路由器将同一页重复送给 VLM。无论 `--page-number-output` 取 `json`、`field` 还是 `inline`，每页记录都会包含 `printed_page_number`（未检测到时为 `null`），便于将 PDF 物理页号与文档印刷页码对齐。
 
 ---
 
@@ -258,6 +260,7 @@ config = RunConfig(
     workers=4,
     emit_triage_manifest=True,
     strip_header_footer_text=True,
+    page_number_output_mode="json",  # "json" | "field" | "inline"
     emit_page_notes=False,
     reflow_paragraphs=True,
     debug_output=False,

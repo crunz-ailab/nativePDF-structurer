@@ -166,12 +166,17 @@ EXTRACTED_SYMBOLS = {
     },
     "nativePDF_structurer.header_footer": {
         "build_header_footer_templates",
+        "confirmed_header_footer_image_exclusion_rects",
         "detect_page_header_footer_bands",
         "extract_header_footer_candidates",
         "extract_header_text_for_markdown",
         "filter_confirmed_header_footer_drawings",
         "header_footer_candidates_match",
+        "merge_edge_drawing_candidates",
         "merge_footer_drawing_candidates",
+        "page_size_bucket_key",
+        "preserved_page_number_line_rects",
+        "select_header_footer_sample_pages",
     },
     "nativePDF_structurer.formula_regions": {
         "formula_column_key",

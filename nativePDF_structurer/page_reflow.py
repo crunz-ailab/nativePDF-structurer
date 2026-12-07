@@ -18,7 +18,25 @@ from collections.abc import Callable
 
 import pymupdf as fitz
 
+from .geometry import rect_area
 from .markdown_formatter import format_sorted_lines_as_markdown
+
+
+def _line_matches_any_preserved_rect(
+    line_rect: fitz.Rect,
+    preserved_rects: list[fitz.Rect],
+    *,
+    overlap_threshold: float = 0.80,
+) -> bool:
+    normalized = fitz.Rect(line_rect).normalize()
+    area = rect_area(normalized)
+    if area <= 0.0:
+        return False
+    for rect in preserved_rects:
+        inter = normalized & fitz.Rect(rect).normalize()
+        if not inter.is_empty and rect_area(inter) / area >= overlap_threshold:
+            return True
+    return False
 
 
 def build_reflowed_page_text(
@@ -33,6 +51,7 @@ def build_reflowed_page_text(
     sort_elements_with_gap_tree: Callable[..., tuple[list[dict], dict]],
     horizontal_barrier_ys: list[float] | None = None,
     reflow_paragraphs: bool = False,
+    preserved_header_footer_rects: list[fitz.Rect] | None = None,
 ) -> tuple[dict, dict[str, str]]:
     """
     处理表格外文本：
@@ -46,6 +65,7 @@ def build_reflowed_page_text(
     """
     groups: dict[int, list[dict]] = defaultdict(list)
     skipped_header_footer_text_line_count = 0
+    preserved_header_footer_text_line_count = 0
     skipped_table_text_line_count = 0
     skipped_visual_region_text_line_count = 0
     skipped_formula_text_line_count = 0
@@ -76,8 +96,18 @@ def build_reflowed_page_text(
                 ),
             )
         ):
-            skipped_header_footer_text_line_count += 1
-            continue
+            is_preserved = bool(line.get("preserve_header_footer")) or (
+                bool(preserved_header_footer_rects)
+                and _line_matches_any_preserved_rect(
+                    line_rect=line["bbox"],
+                    preserved_rects=preserved_header_footer_rects,
+                )
+            )
+            if is_preserved:
+                preserved_header_footer_text_line_count += 1
+            else:
+                skipped_header_footer_text_line_count += 1
+                continue
 
         if (
             line.get("kind", "text") == "text"
@@ -196,6 +226,9 @@ def build_reflowed_page_text(
     metadata = {
         "skipped_header_footer_text_line_count": (
             skipped_header_footer_text_line_count
+        ),
+        "preserved_header_footer_text_line_count": (
+            preserved_header_footer_text_line_count
         ),
         "skipped_table_text_line_count": (
             skipped_table_text_line_count

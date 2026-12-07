@@ -51,7 +51,7 @@ Use it **standalone** when you only need clean Markdown, assets, and CSVs, or pl
 ### RAG-Ready Text & Reading Order
 - **Safe CJK radical normalization**: Normalizes Kangxi radicals (`U+2F00–U+2FD5`) and standalone CJK Radicals Supplement ideographs (`U+2E80–U+2EFF`, with font/context-aware `⼾ → 户/戶`) across both Markdown and CSVs without destructive full NFKC — keeping engineering symbols (`m²`, `℃`, `①`) intact.
 - **Minimal necessary Markdown escaping**: Escapes block-level triggers (stray `=`/`-` lines, leading `#`/`>`/fences, leading list markers inside figure quotes) and strict inline HTML `<tag>` syntax without mangling inline `=`, `_`, `-` in part numbers or math inequalities.
-- **Template & boilerplate hygiene**: Learns repeating header/footer bands across sampled pages to filter decorative vector noise and (optionally) strip repeating header/footer text; preserves physical `(Page N)` provenance on outline-named pages; attaches figure captions to both vector regions and source images; offers optional `--no-page-notes` and `--reflow-paragraphs`.
+- **Header/footer & printed page-number hygiene**: Buckets pages by rounded size and uses **whole-document deterministic stratified odd/even pair sampling** (invariant to `--pages` slicing and `--workers`, with optional deterministic second-pass top-up for gray-zone support); symmetrically extracts header/footer images and merged vector fragments with duplex mirroring, odd/even parity buckets, single-object header title-banner guards, and exact matched-image exclusion boxes; also learns guarded small-font repeating text and sequential printed page-number templates (Arabic, Roman numerals, chapter-page labels, and mixed single-line footers), stripping boilerplate by default while controlling printed page-number emission via `--page-number-output {json,field,inline}` (default `json`, metadata only). Preserves physical `(Page N)` provenance on outline-named pages; attaches figure captions to both vector regions and source images; offers optional `--no-page-notes` and `--reflow-paragraphs`.
 - **Generic reading-order reconstruction**: Built on an extended GapTree spatial backend supporting rotated text, multi-column layouts, narrow numbering columns, local GapTree sorting inside visual regions (avoiding interleaved callout boxes), left-margin side-heading interleaving, and full-width horizontal rule vertical cut barriers.
 
 ### Fast, Clean & Deterministic
@@ -164,6 +164,7 @@ nativePDF-structurer input.pdf -o output-debug/ --pages 1-60 --debug-output
 | `--triage-manifest / --no-triage-manifest` | `on` | Write `triage_manifest.json` for downstream VLM/OCR routing |
 | `--strip-header-footer-text / --no-strip-header-footer-text` | `on` | Exclude text inside confirmed repeating header/footer bands |
 | `--keep-header-text / --no-keep-header-text` | `off` | Retain matched page-header text explicitly in Markdown |
+| `--page-number-output {json,field,inline}` | `json` | Printed page number mode: `json` (default, JSON metadata only), `field` (standalone `页码:<value>` line in Markdown), or `inline` (keep matched page-number line inline while still stripping footer text) |
 | `--include-page-number-in-title / --no-include-page-number-in-title` | `on` | Append physical `(Page N)` provenance to outline-named page titles |
 | `--page-notes / --no-page-notes` | `on` | Emit explanatory note blockquotes on pages with tables/visual regions |
 | `--reflow-paragraphs / --no-reflow-paragraphs` | `off` | Join wrapped prose lines into natural paragraphs instead of hard line breaks |
@@ -215,6 +216,7 @@ Every `asset_path` and `csv_path` is a POSIX path relative to the output directo
   "pages": [
     {
       "page_number": 3,
+      "printed_page_number": "1",
       "page_kind": "scanned_page",
       "needs_ocr": true,
       "escalation_target": "scanned_page",
@@ -240,7 +242,7 @@ Every `asset_path` and `csv_path` is a POSIX path relative to the output directo
 }
 ```
 
-When a page is escalated as `scanned_page`, all child region items on that page are automatically marked `superseded_by_page_escalation: true` so a downstream router never sends the same page to a VLM twice.
+When a page is escalated as `scanned_page`, all child region items on that page are automatically marked `superseded_by_page_escalation: true` so a downstream router never sends the same page to a VLM twice. Every page record also carries `printed_page_number` (`null` when undetected) across all `--page-number-output` modes (`json`, `field`, `inline`), allowing downstream consumers to map physical PDF page indices to printed document page numbers.
 
 ---
 
@@ -258,6 +260,7 @@ config = RunConfig(
     workers=4,
     emit_triage_manifest=True,
     strip_header_footer_text=True,
+    page_number_output_mode="json",  # "json" | "field" | "inline"
     emit_page_notes=False,
     reflow_paragraphs=True,
     debug_output=False,

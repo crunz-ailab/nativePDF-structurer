@@ -168,6 +168,7 @@ class PageStageAdapterDependencies:
     unique_rule_positions: Any
     vertical_rule_connects_horizontal_pair: Any
     STRIP_HEADER_FOOTER_TEXT: bool = True
+    PAGE_NUMBER_OUTPUT_MODE: str = "json"
     EMIT_PAGE_NOTES: bool = True
     REFLOW_PARAGRAPHS: bool = False
     DEBUG_OUTPUT: bool = False
@@ -313,6 +314,10 @@ def process_page_header_footer(
             HEADER_FOOTER_HEIGHT_TOLERANCE_POINTS
         ),
         x_tolerance_points=HEADER_FOOTER_X_TOLERANCE_POINTS,
+        page_number=page_context.page_number,
+        text_edge_page_ratio_by_edge=(
+            HEADER_FOOTER_TEXT_EDGE_PAGE_RATIO_BY_EDGE
+        ),
     )
     (
         page_context.drawings,
@@ -321,16 +326,29 @@ def process_page_header_footer(
         drawings=page_context.drawings,
         header_footer_record=page_context.header_footer_record,
     )
-    page_context.vector_exclusion_rects = []
-    header_band = next(
-        (
-            rect
-            for rect in page_context.header_footer_rects
-            if rect.y0 <= page.rect.y0
-            and rect.y1 < page.rect.y1
-        ),
-        None,
+    page_context.vector_exclusion_rects = (
+        confirmed_header_footer_image_exclusion_rects(
+            header_footer_record=page_context.header_footer_record,
+            page_rect=page.rect,
+        )
     )
+    raw_header_rects = page_context.header_footer_record.get(
+        "header", {}
+    ).get("exclusion_rects", [])
+    if raw_header_rects:
+        header_band: fitz.Rect | list[fitz.Rect] | None = [
+            fitz.Rect(rect).normalize() for rect in raw_header_rects
+        ]
+    else:
+        header_band = next(
+            (
+                rect
+                for rect in page_context.header_footer_rects
+                if rect.y0 <= page.rect.y0
+                and rect.y1 < page.rect.y1
+            ),
+            None,
+        )
     header_text = ""
     header_text_lines: list[dict] = []
     if keep_header_text:
@@ -351,6 +369,14 @@ def process_page_header_footer(
     page_context.header_footer_record["header"][
         "text_line_count"
     ] = len(header_text_lines)
+    printed_page_number = page_context.header_footer_record.get(
+        "printed_page_number"
+    )
+    page_context.header_footer_record["page_number_output_mode"] = getattr(
+        dependencies,
+        "PAGE_NUMBER_OUTPUT_MODE",
+        PAGE_NUMBER_OUTPUT_MODE,
+    )
     detection_seconds = time.perf_counter() - started
     document_run_state.metrics.header_footer_page_detection_seconds += (
         detection_seconds
@@ -367,6 +393,7 @@ def process_page_header_footer(
         header_text=header_text,
         header_text_lines=header_text_lines,
         detection_seconds=detection_seconds,
+        printed_page_number=printed_page_number,
     )
 
 def prepare_page_geometry(
@@ -1287,7 +1314,7 @@ def process_page_semantics(
     text_header_footer_exclusions = (
         list(page_context.header_footer_rects)
         if dependencies.STRIP_HEADER_FOOTER_TEXT
-        else list(page_context.vector_exclusion_rects)
+        else []
     )
     if formula_enabled:
         (
@@ -1526,7 +1553,7 @@ def process_page_reading_order(
     text_header_footer_exclusions = (
         list(page_context.header_footer_rects)
         if dependencies.STRIP_HEADER_FOOTER_TEXT
-        else list(page_context.vector_exclusion_rects)
+        else []
     )
     occupied_non_text_rects = [
         fitz.Rect(element.get("render_bbox", element["bbox"])).normalize()
@@ -1557,8 +1584,47 @@ def process_page_reading_order(
         if not horizontal_barrier_ys or barrier_y - horizontal_barrier_ys[-1] > 4.0:
             horizontal_barrier_ys.append(barrier_y)
 
+    page_number_output_mode = getattr(
+        dependencies,
+        "PAGE_NUMBER_OUTPUT_MODE",
+        PAGE_NUMBER_OUTPUT_MODE,
+    )
+    preserved_page_number_rects: list[fitz.Rect] = []
+    synthetic_inline_page_numbers: list[dict] = []
+    if (
+        dependencies.STRIP_HEADER_FOOTER_TEXT
+        and page_number_output_mode == "inline"
+    ):
+        preserved_page_number_rects = preserved_page_number_line_rects(
+            header_footer_record=page_context.header_footer_record,
+            page_rect=page.rect,
+        )
+        printed_pn = page_context.header_footer_record.get(
+            "printed_page_number"
+        )
+        raw_pn_bbox = page_context.header_footer_record.get(
+            "printed_page_number_bbox"
+        )
+        if (
+            printed_pn
+            and raw_pn_bbox
+            and not page_context.header_footer_record.get(
+                "printed_page_number_standalone", True
+            )
+        ):
+            synthetic_inline_page_numbers.append(
+                {
+                    "kind": "text",
+                    "text": str(printed_pn),
+                    "bbox": fitz.Rect(raw_pn_bbox).normalize(),
+                    "angle": 0,
+                    "preserve_header_footer": True,
+                }
+            )
+
     reflow_elements = [
         *page_context.text_lines,
+        *synthetic_inline_page_numbers,
         *page_context.text_separator_markdown_elements,
         *page_context.table_markdown_elements,
         *page_context.visual_region_markdown_elements,
@@ -1580,6 +1646,7 @@ def process_page_reading_order(
         excluded_formula_rects=page_context.formula_text_rects,
         line_is_inside_any_table=line_is_inside_any_table,
         sort_elements_with_gap_tree=sort_elements_with_gap_tree,
+        preserved_header_footer_rects=preserved_page_number_rects,
         horizontal_barrier_ys=horizontal_barrier_ys,
         reflow_paragraphs=dependencies.REFLOW_PARAGRAPHS,
     )
@@ -1666,6 +1733,7 @@ class PagePipelineDependencies:
     formula_detection_enabled: bool
     debug_output_enabled: bool
     force_pure_text_table_to_markdown: bool
+    page_number_output_mode: str = "json"
 
 def process_page(
     page_index: int,
@@ -1687,6 +1755,9 @@ def process_page(
         keep_header_text=dependencies.keep_header_text,
     )
     header_text = header_footer_result.header_text
+    printed_page_number = getattr(
+        header_footer_result, "printed_page_number", None
+    )
     page_context.record_stage(PageStage.HEADER_FOOTER)
 
     dependencies.prepare_page_geometry(
@@ -1724,6 +1795,11 @@ def process_page(
     page_context.markdown_lines = [page_context.markdown_page_title]
     if header_text:
         page_context.markdown_lines.extend(["", f"页眉:{header_text}"])
+    if (
+        getattr(dependencies, "page_number_output_mode", "json") == "field"
+        and printed_page_number
+    ):
+        page_context.markdown_lines.extend(["", f"页码:{printed_page_number}"])
 
     dependencies.build_page_table_candidates(
         page_context,
@@ -1939,6 +2015,7 @@ class DocumentFinalizeDependencies:
     write_visual_region_report: Any
     run_emit_triage_manifest: bool = True
     run_strip_header_footer_text: bool = True
+    run_page_number_output_mode: str = "json"
     run_include_page_number_in_title: bool = True
     run_emit_page_notes: bool = True
     run_reflow_paragraphs: bool = False
@@ -2092,6 +2169,11 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
     run_enable_pdf_outline_heading_assignment = dependencies.run_enable_pdf_outline_heading_assignment
     run_force_pure_text_table_to_markdown = dependencies.run_force_pure_text_table_to_markdown
     run_keep_header_text = dependencies.run_keep_header_text
+    run_page_number_output_mode = getattr(
+        dependencies,
+        "run_page_number_output_mode",
+        PAGE_NUMBER_OUTPUT_MODE,
+    )
     run_metrics = dependencies.run_metrics
     run_output_dir = dependencies.run_output_dir
     run_source_pdf = dependencies.run_source_pdf
@@ -2477,7 +2559,29 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
                 if run_keep_header_text
                 else None
             ),
+            "page_number_output_mode": run_page_number_output_mode,
+            "page_number_markdown_format": (
+                "页码:<印刷页码>"
+                if run_page_number_output_mode == "field"
+                else None
+            ),
+            "sampling_strategy": "whole_document_stratified_pairs",
+            "max_sample_pages_per_size_bucket": (
+                HEADER_FOOTER_MAX_SAMPLE_PAGES
+            ),
+            "adaptive_second_pass_max_extra": (
+                HEADER_FOOTER_ADAPTIVE_SECOND_PASS_MAX_EXTRA
+            ),
+            "minimum_page_support_floor": (
+                HEADER_FOOTER_MIN_PAGE_SUPPORT
+            ),
             "sample_pages": (
+                serialized_header_footer_templates.get("header", {}).get(
+                    "sample_page_numbers",
+                    [],
+                )
+            ),
+            "legacy_sample_window": (
                 f"{HEADER_FOOTER_SAMPLE_START_PAGE}-"
                 f"{HEADER_FOOTER_SAMPLE_MAX_PAGE}"
             ),
@@ -2487,7 +2591,20 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
             "candidate_edge_page_ratio_by_edge": (
                 HEADER_FOOTER_EDGE_PAGE_RATIO_BY_EDGE
             ),
+            "single_object_header_max_page_ratio": (
+                HEADER_FOOTER_SINGLE_OBJECT_HEADER_MAX_PAGE_RATIO
+            ),
+            "text_edge_page_ratio_by_edge": (
+                HEADER_FOOTER_TEXT_EDGE_PAGE_RATIO_BY_EDGE
+            ),
+            "bbox_must_be_fully_inside_candidate_band": True,
             "footer_bbox_must_be_fully_inside_candidate_band": True,
+            "page_size_bucketing_enabled": (
+                HEADER_FOOTER_ENABLE_SIZE_BUCKETS
+            ),
+            "parity_bucketing_enabled": (
+                HEADER_FOOTER_ENABLE_PARITY_BUCKETS
+            ),
             "minimum_matched_objects_by_edge": (
                 HEADER_FOOTER_MIN_MATCHED_OBJECTS_BY_EDGE
             ),
@@ -2495,8 +2612,9 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
                 HEADER_FOOTER_MIN_SUPPORT_RATIO_BY_EDGE
             ),
             "confirmed_object_action": (
-                "remove matched drawing objects before every downstream "
-                "vector-dependent stage"
+                "remove matched drawing objects before downstream vector "
+                "stages and exclude exact matched image bboxes from source "
+                "image / visual region extraction"
             ),
             "header_footer_text_policy": (
                 "exclude text lines inside confirmed repeating header/footer bands"
@@ -2510,9 +2628,12 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
             "strip_header_footer_text": run_strip_header_footer_text,
             "emit_page_notes": run_emit_page_notes,
             "reflow_paragraphs": run_reflow_paragraphs,
-            "text_content_used_for_matching": False,
-            "footer_composite_drawing_policy": {
+            "text_content_used_for_matching": (
+                HEADER_FOOTER_ENABLE_TEXT_TEMPLATES
+            ),
+            "edge_composite_drawing_policy": {
                 "enabled": True,
+                "applies_to_edges": ["header", "footer"],
                 "candidate_band_only": True,
                 "maximum_horizontal_gap_points": (
                     HEADER_FOOTER_X_TOLERANCE_POINTS
@@ -2522,16 +2643,19 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
                 ),
                 "preserve_all_source_drawing_ids": True,
             },
-            "footer_horizontal_position_policy": (
-                "distance to nearest outer page edge; left/right mirror "
-                "positions share one template"
+            "horizontal_position_policy": (
+                "distance to nearest outer page edge for mirrored duplex "
+                "support on both header and footer, plus odd/even parity "
+                "buckets for asymmetric layouts"
             ),
             "hard_conditions": [
-                "same object type",
-                "height difference <= 1pt",
-                "header absolute x0 difference <= 2pt; footer outer-edge distance and width difference <= 2pt",
+                "same object type (image, merged drawing, or guarded small-font edge text)",
+                "full object bbox enclosed in edge band and below background area ratio",
+                "height difference <= 1pt (graphics)",
+                "outer-edge distance and width difference <= 2pt (mirrored graphics)",
                 "edge offset difference <= 3pt",
-                "identical normalized image/vector content digest",
+                "identical normalized image/vector content digest or guarded text/page-number template",
+                "minimum support floor >= 3 pages per size bucket (or parity bucket)",
             ],
             "templates": serialized_header_footer_templates,
             "header_band_page_count": len(header_band_pages),
@@ -2958,6 +3082,7 @@ def finalize_document_run(*, dependencies: DocumentFinalizeDependencies) -> Any:
         pages=header_footer_pages_output,
         detect_footer=HEADER_FOOTER_DETECT_FOOTER,
         keep_header_text_in_markdown=run_keep_header_text,
+        page_number_output_mode=run_page_number_output_mode,
     )
 
     write_gaptree_report(
@@ -3024,7 +3149,7 @@ from nativePDF_structurer.rule_preclassification import detect_preclassified_rul
 from nativePDF_structurer.debug_reports import write_logical_horizontal_rule_report, write_visual_region_report, write_claim_conflict_report, write_formula_region_report, write_source_image_report, serialize_header_footer_templates, write_header_footer_report, write_heading_detection_report, write_figure_caption_report, render_gaptree_debug_image, write_gaptree_report
 from nativePDF_structurer.table_output import emit_table_candidate, materialize_surviving_table_artifacts
 from nativePDF_structurer.table_output import padded_table_candidate_clip, save_rotated_table_image, table_to_markdown, write_table_csv
-from nativePDF_structurer.header_footer import build_header_footer_templates, detect_page_header_footer_bands, extract_header_text_for_markdown, filter_confirmed_header_footer_drawings
+from nativePDF_structurer.header_footer import build_header_footer_templates, confirmed_header_footer_image_exclusion_rects, detect_page_header_footer_bands, extract_header_text_for_markdown, filter_confirmed_header_footer_drawings, preserved_page_number_line_rects
 from nativePDF_structurer.formula_regions import MATH_FONT_HINTS, process_page_formula_regions
 from nativePDF_structurer.figure_captions import classify_figure_caption_roles
 from nativePDF_structurer.heading_detection import annotate_heading_levels, build_document_typography_profile
@@ -3086,6 +3211,7 @@ class _EffectiveRunSettings:
     formula_output_mode: str
     enable_pdf_outline_heading_assignment: bool
     force_pure_text_table_to_markdown: bool
+    page_number_output_mode: str = "json"
     workers: int = 1
 
 
@@ -3114,6 +3240,7 @@ def _resolve_run_settings(
             enable_font_heading_inference=config.enable_font_heading_inference,
             enable_table_header_detection=config.enable_table_header_detection,
             keep_header_text=config.keep_header_text,
+            page_number_output_mode=config.page_number_output_mode,
             enable_formula_detection=config.enable_formula_detection,
             formula_output_mode=config.formula_output_mode,
             enable_pdf_outline_heading_assignment=(
@@ -3139,6 +3266,7 @@ def _resolve_run_settings(
         enable_font_heading_inference=ENABLE_FONT_HEADING_INFERENCE,
         enable_table_header_detection=ENABLE_TABLE_HEADER_DETECTION,
         keep_header_text=KEEP_HEADER_TEXT_IN_MARKDOWN,
+        page_number_output_mode=PAGE_NUMBER_OUTPUT_MODE,
         enable_formula_detection=ENABLE_FORMULA_DETECTION,
         formula_output_mode=FORMULA_OUTPUT_MODE,
         enable_pdf_outline_heading_assignment=(
@@ -3362,12 +3490,31 @@ HEADER_FOOTER_SAMPLE_START_PAGE = 2
 
 HEADER_FOOTER_SAMPLE_MAX_PAGE = 20
 
-HEADER_FOOTER_CANDIDATE_COUNT = 3
+HEADER_FOOTER_MAX_SAMPLE_PAGES = 24
+
+HEADER_FOOTER_MIN_PAGE_SUPPORT = 3
+
+HEADER_FOOTER_ADAPTIVE_SECOND_PASS_MAX_EXTRA = 12
+
+HEADER_FOOTER_CANDIDATE_COUNT = 8
 
 HEADER_FOOTER_EDGE_PAGE_RATIO_BY_EDGE = {
     "header": 0.18,
     "footer": 0.08,
 }
+
+HEADER_FOOTER_SINGLE_OBJECT_HEADER_MAX_PAGE_RATIO = 0.09
+
+HEADER_FOOTER_TEXT_EDGE_PAGE_RATIO_BY_EDGE = {
+    "header": 0.08,
+    "footer": 0.10,
+}
+
+HEADER_FOOTER_ENABLE_TEXT_TEMPLATES = True
+
+HEADER_FOOTER_ENABLE_PARITY_BUCKETS = True
+
+HEADER_FOOTER_ENABLE_SIZE_BUCKETS = True
 
 HEADER_FOOTER_HEIGHT_TOLERANCE_POINTS = 1.0
 
@@ -3390,6 +3537,8 @@ HEADER_FOOTER_MIN_SUPPORT_RATIO_BY_EDGE = {
 HEADER_FOOTER_DETECT_FOOTER = True
 
 KEEP_HEADER_TEXT_IN_MARKDOWN = False
+
+PAGE_NUMBER_OUTPUT_MODE = "json"
 
 HEADER_TEXT_OVERLAP_THRESHOLD = 0.50
 
@@ -3618,6 +3767,7 @@ def _build_page_pipeline_dependencies(
         unique_rule_positions=unique_rule_positions,
         vertical_rule_connects_horizontal_pair=vertical_rule_connects_horizontal_pair,
         STRIP_HEADER_FOOTER_TEXT=settings.strip_header_footer_text,
+        PAGE_NUMBER_OUTPUT_MODE=settings.page_number_output_mode,
         EMIT_PAGE_NOTES=settings.emit_page_notes,
         REFLOW_PARAGRAPHS=settings.reflow_paragraphs,
         DEBUG_OUTPUT=settings.debug_output,
@@ -3691,6 +3841,7 @@ def _build_page_pipeline_dependencies(
             include_page_number=settings.include_page_number_in_title,
         ),
         keep_header_text=settings.keep_header_text,
+        page_number_output_mode=settings.page_number_output_mode,
         formula_detection_enabled=settings.enable_formula_detection,
         debug_output_enabled=settings.debug_output,
         force_pure_text_table_to_markdown=(
@@ -3800,6 +3951,7 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
     run_enable_font_heading_inference = settings.enable_font_heading_inference
     run_enable_table_header_detection = settings.enable_table_header_detection
     run_keep_header_text = settings.keep_header_text
+    run_page_number_output_mode = settings.page_number_output_mode
     run_enable_formula_detection = settings.enable_formula_detection
     run_formula_output_mode = settings.formula_output_mode
     run_enable_pdf_outline_heading_assignment = (
@@ -3889,6 +4041,21 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
         max_background_area_page_ratio=MAX_BACKGROUND_AREA_PAGE_RATIO,
         image_content_signature=image_content_signature,
         drawing_content_signature=drawing_content_signature,
+        max_sample_pages=HEADER_FOOTER_MAX_SAMPLE_PAGES,
+        minimum_page_support_floor=HEADER_FOOTER_MIN_PAGE_SUPPORT,
+        enable_text_templates=HEADER_FOOTER_ENABLE_TEXT_TEMPLATES,
+        text_edge_page_ratio_by_edge=(
+            HEADER_FOOTER_TEXT_EDGE_PAGE_RATIO_BY_EDGE
+        ),
+        single_object_header_max_page_ratio=(
+            HEADER_FOOTER_SINGLE_OBJECT_HEADER_MAX_PAGE_RATIO
+        ),
+        enable_parity_buckets=HEADER_FOOTER_ENABLE_PARITY_BUCKETS,
+        enable_size_buckets=HEADER_FOOTER_ENABLE_SIZE_BUCKETS,
+        adaptive_second_pass_max_extra=(
+            HEADER_FOOTER_ADAPTIVE_SECOND_PASS_MAX_EXTRA
+        ),
+        band_padding_points=HEADER_FOOTER_BAND_PADDING_POINTS,
     )
     run_metrics.header_footer_template_seconds = (
         time.perf_counter() - header_footer_template_started
@@ -4116,6 +4283,7 @@ def main(context: ParseRunContext | None = None) -> ParseResult:
             run_enable_pdf_outline_heading_assignment=run_enable_pdf_outline_heading_assignment,
             run_force_pure_text_table_to_markdown=run_force_pure_text_table_to_markdown,
             run_keep_header_text=run_keep_header_text,
+            run_page_number_output_mode=run_page_number_output_mode,
             run_metrics=run_metrics,
             run_output_dir=run_output_dir,
             run_source_pdf=run_source_pdf,
