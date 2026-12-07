@@ -63,6 +63,7 @@ class RunConfigTests(unittest.TestCase):
                 force_pure_text_table_to_markdown=True,
                 emit_triage_manifest=False,
                 strip_header_footer_text=False,
+                page_number_output_mode="field",
                 include_page_number_in_title=False,
                 emit_page_notes=False,
                 reflow_paragraphs=True,
@@ -73,6 +74,7 @@ class RunConfigTests(unittest.TestCase):
         self.assertFalse(default_config.force_pure_text_table_to_markdown)
         self.assertTrue(default_config.emit_triage_manifest)
         self.assertTrue(default_config.strip_header_footer_text)
+        self.assertEqual(default_config.page_number_output_mode, "json")
         self.assertTrue(default_config.include_page_number_in_title)
         self.assertTrue(default_config.emit_page_notes)
         self.assertFalse(default_config.reflow_paragraphs)
@@ -83,10 +85,20 @@ class RunConfigTests(unittest.TestCase):
         self.assertTrue(override_config.force_pure_text_table_to_markdown)
         self.assertFalse(override_config.emit_triage_manifest)
         self.assertFalse(override_config.strip_header_footer_text)
+        self.assertEqual(override_config.page_number_output_mode, "field")
         self.assertFalse(override_config.include_page_number_in_title)
         self.assertFalse(override_config.emit_page_notes)
         self.assertTrue(override_config.reflow_paragraphs)
         self.assertEqual(override_config.workers, 4)
+
+    def test_page_number_output_mode_must_be_supported(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as source:
+            with self.assertRaisesRegex(ValueError, "page_number_output_mode"):
+                RunConfig(
+                    source_pdf=source.name,
+                    output_dir=Path(source.name).with_suffix(""),
+                    page_number_output_mode="invalid",
+                )
 
     def test_workers_must_be_positive(self) -> None:
         with tempfile.NamedTemporaryFile(suffix=".pdf") as source:

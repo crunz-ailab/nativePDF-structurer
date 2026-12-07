@@ -79,6 +79,7 @@ class PageHeaderFooterResult:
     header_text: str
     header_text_lines: list[dict[str, Any]]
     detection_seconds: float
+    printed_page_number: str | None = None
 
 
 @dataclass

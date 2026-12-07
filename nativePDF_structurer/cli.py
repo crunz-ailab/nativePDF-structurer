@@ -77,6 +77,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit matched page-header text in Markdown",
     )
     parser.add_argument(
+        "--page-number-output",
+        choices=("json", "field", "inline"),
+        default="json",
+        help=(
+            "printed page number output: json (default, metadata only), "
+            "field (emit '页码:<value>' line in Markdown), or "
+            "inline (preserve matched page-number line in Markdown text)"
+        ),
+    )
+    parser.add_argument(
         "--formula-detection",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -156,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_font_heading_inference=args.font_heading_inference,
         enable_table_header_detection=args.table_header_detection,
         keep_header_text=args.keep_header_text,
+        page_number_output_mode=args.page_number_output,
         enable_formula_detection=args.formula_detection,
         formula_output_mode=args.formula_output,
         enable_pdf_outline_heading_assignment=(

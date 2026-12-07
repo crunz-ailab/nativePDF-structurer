@@ -76,6 +76,9 @@ def finalize_page_context(
     table_decisions = context.table_ownership_decisions
     context.page_record = {
         "page_number": context.page_number,
+        "printed_page_number": context.header_footer_record.get(
+            "printed_page_number"
+        ),
         "markdown_page_title": context.markdown_page_title,
         "outline_page_name": context.outline_page_name,
         "page_rotation_metadata": context.page.rotation,

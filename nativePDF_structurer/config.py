@@ -60,6 +60,7 @@ class RunConfig:
     enable_font_heading_inference: bool = False
     enable_table_header_detection: bool = False
     keep_header_text: bool = False
+    page_number_output_mode: str = "json"
     enable_formula_detection: bool = True
     enable_pdf_outline_heading_assignment: bool = True
     force_pure_text_table_to_markdown: bool = False
@@ -81,6 +82,10 @@ class RunConfig:
         if self.formula_output_mode not in {"image", "latex", "hybrid"}:
             raise ValueError(
                 "formula_output_mode must be one of: image, latex, hybrid"
+            )
+        if self.page_number_output_mode not in {"json", "field", "inline"}:
+            raise ValueError(
+                "page_number_output_mode must be one of: json, field, inline"
             )
         if int(self.workers) < 1:
             raise ValueError("workers must be at least 1")

@@ -863,6 +863,10 @@ def build_triage_manifest(
                 if asset_candidate.is_absolute()
                 else asset_candidate.as_posix()
             )
+        if "printed_page_number" not in triage:
+            triage["printed_page_number"] = page_record.get(
+                "printed_page_number"
+            )
         page_triage_by_number[page_number] = triage
 
     region_items: list[dict[str, Any]] = []

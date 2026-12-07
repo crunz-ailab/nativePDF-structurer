@@ -90,6 +90,44 @@ class PageReflowTests(unittest.TestCase):
         self.assertIn("---", grouped["0"])
         self.assertIn("旋转说明", grouped["90"])
 
+    def test_preserved_header_footer_rects_keep_only_page_number_line(self) -> None:
+        lines = [
+            {
+                "kind": "text",
+                "text": "正文段落",
+                "angle": 0,
+                "bbox": fitz.Rect(10, 40, 80, 50),
+            },
+            {
+                "kind": "text",
+                "text": "重复页尾版权",
+                "angle": 0,
+                "bbox": fitz.Rect(20, 92, 65, 97),
+            },
+            {
+                "kind": "text",
+                "text": "48",
+                "angle": 0,
+                "bbox": fitz.Rect(85, 92, 95, 97),
+            },
+        ]
+        metadata, grouped = build_reflowed_page_text(
+            text_lines=lines,
+            page_rect=fitz.Rect(0, 0, 100, 100),
+            excluded_header_footer_rects=[fitz.Rect(0, 90, 100, 100)],
+            excluded_table_rects=[],
+            excluded_visual_region_rects=[],
+            excluded_formula_rects=[],
+            line_is_inside_any_table=self._inside,
+            sort_elements_with_gap_tree=self._sort,
+            preserved_header_footer_rects=[fitz.Rect(84, 91, 96, 98)],
+        )
+        self.assertEqual(metadata["skipped_header_footer_text_line_count"], 1)
+        self.assertEqual(metadata["preserved_header_footer_text_line_count"], 1)
+        self.assertIn("正文段落", grouped["0"])
+        self.assertIn("48", grouped["0"])
+        self.assertNotIn("重复页尾版权", grouped["0"])
+
     def test_append_reflowed_text_uses_stable_direction_order(self) -> None:
         page_markdown: list[str] = []
 

@@ -22,6 +22,7 @@ class CommandLineInterfaceTests(unittest.TestCase):
             "--font-heading-inference",
             "--table-header-detection",
             "--keep-header-text",
+            "--page-number-output",
             "--formula-detection",
             "--formula-output",
             "--pdf-outline-heading-assignment",

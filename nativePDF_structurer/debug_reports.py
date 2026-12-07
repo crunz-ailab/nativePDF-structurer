@@ -416,64 +416,162 @@ def write_claim_conflict_report(
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+def _serialize_edge_template_data(edge_data: dict) -> dict:
+    return {
+        "enabled": bool(edge_data.get("enabled")),
+        "page_size_key": edge_data.get("page_size_key"),
+        "sample_page_numbers": edge_data.get("sample_page_numbers", []),
+        "second_pass_added_pages": edge_data.get(
+            "second_pass_added_pages", []
+        ),
+        "minimum_page_support": edge_data.get("minimum_page_support", 0),
+        "minimum_matched_objects": edge_data.get(
+            "minimum_matched_objects", 0
+        ),
+        "body_median_font_size": edge_data.get("body_median_font_size"),
+        "cooccurring_pages": edge_data.get("cooccurring_pages", []),
+        "text_cooccurring_pages": edge_data.get("text_cooccurring_pages", []),
+        "templates": [
+            {
+                "kind": template["kind"],
+                "bbox": [round(value, 3) for value in template["bbox"]],
+                "height": round(template["height"], 3),
+                "width": round(template.get("width", 0.0), 3),
+                "x0": round(template["x0"], 3),
+                "edge_offset": round(template["edge_offset"], 3),
+                "outer_offset": (
+                    round(template["outer_offset"], 3)
+                    if template.get("outer_offset") is not None
+                    else None
+                ),
+                "outer_side": template.get("outer_side"),
+                "parity": template.get("parity", "all"),
+                "allow_single_anchor_match": bool(
+                    template.get("allow_single_anchor_match", False)
+                ),
+                "composite_member_count": int(
+                    template.get("composite_member_count", 1)
+                ),
+                "content_signature_prefix": template["content_signature"][:12],
+            }
+            for template in edge_data.get("templates", [])
+        ],
+        "text_templates": [
+            {
+                "kind": template.get("kind", "text"),
+                "text_match_mode": template.get("text_match_mode"),
+                "text_template": template.get("text_template"),
+                "bbox": [round(value, 3) for value in template["bbox"]],
+                "font_size": round(template.get("font_size", 0.0), 2),
+                "x0": round(template["x0"], 3),
+                "outer_offset": (
+                    round(template["outer_offset"], 3)
+                    if template.get("outer_offset") is not None
+                    else None
+                ),
+                "edge_offset": round(template["edge_offset"], 3),
+                "parity": template.get("parity", "all"),
+                "content_signature_prefix": template["content_signature"][:12],
+            }
+            for template in edge_data.get("text_templates", [])
+        ],
+    }
+
+
 def serialize_header_footer_templates(
     templates: dict[str, dict],
 ) -> dict[str, dict]:
     """将页眉/页尾内部模板转换为精简可序列化结构。"""
-    output: dict[str, dict] = {}
-
-    for edge in ["header", "footer"]:
-        edge_data = templates.get(edge, {})
-        output[edge] = {
-            "enabled": bool(edge_data.get("enabled")),
-            "sample_page_numbers": edge_data.get(
-                "sample_page_numbers", []
-            ),
-            "minimum_page_support": edge_data.get(
-                "minimum_page_support", 0
-            ),
-            "minimum_matched_objects": edge_data.get(
-                "minimum_matched_objects", 0
-            ),
-            "cooccurring_pages": edge_data.get(
-                "cooccurring_pages", []
-            ),
-            "templates": [
-                {
-                    "kind": template["kind"],
-                    "bbox": [
-                        round(value, 3)
-                        for value in template["bbox"]
-                    ],
-                    "height": round(template["height"], 3),
-                    "width": round(
-                        template.get("width", 0.0), 3
-                    ),
-                    "x0": round(template["x0"], 3),
-                    "edge_offset": round(
-                        template["edge_offset"], 3
-                    ),
-                    "outer_offset": (
-                        round(template["outer_offset"], 3)
-                        if template.get("outer_offset")
-                        is not None
-                        else None
-                    ),
-                    "outer_side": template.get("outer_side"),
-                    "composite_member_count": int(
-                        template.get(
-                            "composite_member_count", 1
-                        )
-                    ),
-                    "content_signature_prefix": template[
-                        "content_signature"
-                    ][:12],
-                }
-                for template in edge_data.get("templates", [])
-            ],
+    output: dict[str, dict] = {
+        edge: _serialize_edge_template_data(templates.get(edge, {}))
+        for edge in ("header", "footer")
+    }
+    if "sampling_strategy" in templates:
+        output["sampling_strategy"] = templates["sampling_strategy"]
+    if "primary_page_size_key" in templates:
+        output["primary_page_size_key"] = templates["primary_page_size_key"]
+    if "page_size_counts" in templates:
+        output["page_size_counts"] = dict(templates["page_size_counts"])
+    by_size = templates.get("by_page_size")
+    if isinstance(by_size, dict) and by_size:
+        output["by_page_size"] = {
+            size_key: {
+                edge: _serialize_edge_template_data(bucket.get(edge, {}))
+                for edge in ("header", "footer")
+            }
+            for size_key, bucket in by_size.items()
         }
-
     return output
+
+
+def _append_edge_template_markdown(
+    lines: list[str],
+    heading: str,
+    edge_data: dict,
+) -> None:
+    lines.extend(
+        [
+            "",
+            heading,
+            "",
+            f"启用：{'是' if edge_data['enabled'] else '否'}",
+            "",
+            f"样本页：`{edge_data['sample_page_numbers']}`",
+        ]
+    )
+    if edge_data.get("second_pass_added_pages"):
+        lines.extend(
+            [
+                "",
+                f"二次补采页：`{edge_data['second_pass_added_pages']}`",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            f"共同匹配页：`{edge_data['cooccurring_pages']}`",
+            "",
+            "| 类型 | 奇偶 | bbox | 宽×高 | X0 | 外侧距离 | 距上下页边 | 成员数 | 单锚点回退 | 内容摘要 |",
+            "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+        ]
+    )
+    for template in edge_data.get("templates", []):
+        lines.append(
+            f"| {template['kind']} "
+            f"| {template.get('parity', 'all')} "
+            f"| `{template['bbox']}` "
+            f"| {template['width']}×{template['height']} "
+            f"| {template['x0']} "
+            f"| {template['outer_offset']} "
+            f"| {template['edge_offset']} "
+            f"| {template['composite_member_count']} "
+            f"| {'是' if template.get('allow_single_anchor_match') else '否'} "
+            f"| `{template['content_signature_prefix']}` |"
+        )
+    text_templates = edge_data.get("text_templates", [])
+    if text_templates:
+        lines.extend(
+            [
+                "",
+                "| 文字模式 | 奇偶 | 模板文本 | 字号 | X0 | 外侧距离 | 距上下页边 | 内容摘要 |",
+                "|---|---|---|---:|---:|---:|---:|---|",
+            ]
+        )
+        for template in text_templates:
+            escaped_text = str(template.get("text_template", "")).replace(
+                "|", "\\|"
+            )
+            lines.append(
+                f"| {template.get('text_match_mode')} "
+                f"| {template.get('parity', 'all')} "
+                f"| `{escaped_text}` "
+                f"| {template.get('font_size')} "
+                f"| {template['x0']} "
+                f"| {template['outer_offset']} "
+                f"| {template['edge_offset']} "
+                f"| `{template['content_signature_prefix']}` |"
+            )
+
 
 def write_header_footer_report(
     path: Path,
@@ -482,15 +580,20 @@ def write_header_footer_report(
     *,
     detect_footer: bool,
     keep_header_text_in_markdown: bool,
+    page_number_output_mode: str = "json",
 ) -> None:
     """输出页眉/页尾硬匹配模板及逐页结果。"""
-    serialized_templates = serialize_header_footer_templates(
-        templates
-    )
+    serialized_templates = serialize_header_footer_templates(templates)
+    page_size_counts = serialized_templates.get("page_size_counts", {})
+    mode_desc = {
+        "json": "`json`（仅写入 JSON 元数据，Markdown 正文清理）",
+        "field": "`field`（JSON 元数据 + Markdown 独立字段 `页码:<值>`）",
+        "inline": "`inline`（JSON 元数据 + Markdown 正文流原位保留页码）",
+    }.get(page_number_output_mode, f"`{page_number_output_mode}`")
     lines = [
         "# 页眉与页尾硬匹配报告",
         "",
-        "文字内容不参与模板匹配；页眉使用绝对X位置，页尾复合对象使用距最近外侧页边的位置，二者均硬匹配尺寸、距页边高度和内容摘要。",
+        "采用全书确定性分层奇偶配对采样与页面尺寸分桶；页眉/页尾对称提取图片与合并矢量并使用外侧页边偏移及奇偶分桶匹配，同时结合受控的小字号重复文字/顺序页码模板。",
         "",
         (
             "页尾检测：停用。"
@@ -502,36 +605,30 @@ def write_header_footer_report(
             if keep_header_text_in_markdown
             else "页眉文字回写：停用。"
         ),
+        f"印刷页码输出模式：{mode_desc}。",
     ]
-
-    for edge, label in [("header", "页眉"), ("footer", "页尾")]:
-        edge_data = serialized_templates[edge]
+    if page_size_counts:
         lines.extend(
             [
-                "",
-                f"## {label}模板",
-                "",
-                f"启用：{'是' if edge_data['enabled'] else '否'}",
-                "",
-                f"样本页：`{edge_data['sample_page_numbers']}`",
-                "",
-                f"共同匹配页：`{edge_data['cooccurring_pages']}`",
-                "",
-                "| 类型 | bbox | 宽×高 | X0 | 外侧距离 | 距上下页边 | 成员数 | 内容摘要 |",
-                "|---|---|---:|---:|---:|---:|---:|---|",
+                f"页面尺寸分桶：`{page_size_counts}`。",
             ]
         )
 
-        for template in edge_data["templates"]:
-            lines.append(
-                f"| {template['kind']} "
-                f"| `{template['bbox']}` "
-                f"| {template['width']}×{template['height']} "
-                f"| {template['x0']} "
-                f"| {template['outer_offset']} "
-                f"| {template['edge_offset']} "
-                f"| {template['composite_member_count']} "
-                f"| `{template['content_signature_prefix']}` |"
+    by_size = serialized_templates.get("by_page_size", {})
+    if len(by_size) > 1:
+        for size_key, bucket in by_size.items():
+            for edge, label in [("header", "页眉"), ("footer", "页尾")]:
+                _append_edge_template_markdown(
+                    lines,
+                    f"## {label}模板（{size_key}）",
+                    bucket[edge],
+                )
+    else:
+        for edge, label in [("header", "页眉"), ("footer", "页尾")]:
+            _append_edge_template_markdown(
+                lines,
+                f"## {label}模板",
+                serialized_templates[edge],
             )
 
     lines.extend(
@@ -539,18 +636,25 @@ def write_header_footer_report(
             "",
             "## 逐页结果",
             "",
-            "| 页面 | 页眉匹配对象 | 页眉排除带 | 页尾匹配对象 | 页尾排除带 |",
-            "|---:|---:|---|---:|---|",
+            "| 页面 | 印刷页码 | 尺寸 | 页眉图形/文字 | 页眉模式 | 页眉排除带 | 页尾图形/文字 | 页尾模式 | 页尾排除带 |",
+            "|---:|---|---|---|---|---|---|---|---|",
         ]
     )
 
     for page in pages:
+        header = page["header"]
+        footer = page["footer"]
+        printed_pn = page.get("printed_page_number")
         lines.append(
             f"| {page['page_number']} "
-            f"| {page['header']['matched_object_count']} "
-            f"| `{page['header']['band']}` "
-            f"| {page['footer']['matched_object_count']} "
-            f"| `{page['footer']['band']}` |"
+            f"| `{printed_pn}` "
+            f"| {page.get('page_size_key', '-')} "
+            f"| {header.get('matched_object_count', 0)}/{header.get('matched_text_count', 0)} "
+            f"| `{header.get('band_mode')}` "
+            f"| `{header.get('band')}` "
+            f"| {footer.get('matched_object_count', 0)}/{footer.get('matched_text_count', 0)} "
+            f"| `{footer.get('band_mode')}` "
+            f"| `{footer.get('band')}` |"
         )
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
