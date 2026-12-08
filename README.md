@@ -234,15 +234,49 @@ output/
       "page_number": 3,
       "kind": "source_image",
       "escalation_target": "none",
+      "escalation_priority": "none",
+      "native_confidence": 0.45,
+      "confidence_tier": "low",
+      "reason_codes": [
+        "source_image_rendered_composite",
+        "superseded_by_scanned_page_escalation"
+      ],
       "superseded_by_page_escalation": true,
       "superseded_by_item_id": "page#3",
       "asset_path": "source_images/page_003_composite_01.png"
+    },
+    {
+      "item_id": "page#8:table#1",
+      "page_number": 8,
+      "kind": "table",
+      "escalation_target": "table",
+      "escalation_priority": "high",
+      "native_confidence": 0.35,
+      "confidence_tier": "low",
+      "reason_codes": [
+        "table_has_embedded_images",
+        "table_auto_rotated",
+        "rendered_as_table_image"
+      ],
+      "asset_path": "table_images_auto_rotated/page_008_table_01_rotated_-90.png",
+      "csv_path": "tables/page_008_table_01_rotated_-90.csv"
     }
   ]
 }
 ```
 
 当整页被升级为 `scanned_page` 时，该页内的所有子区域项会自动标记 `superseded_by_page_escalation: true`，避免下游路由器将同一页重复送给 VLM。无论 `--page-number-output` 取 `json`、`field` 还是 `inline`，每页记录都会包含 `printed_page_number`（未检测到时为 `null`），便于将 PDF 物理页号与文档印刷页码对齐。
+
+### 置信度与 `reason_codes` 排序说明
+每个页面与 `items[]` 条目统一输出**单一 `native_confidence`**（`0.05–0.95`，表示**仅靠原生提取、不调用 VLM/OCR 即可完整表达语义的可信度**）与 `confidence_tier`（`high >= 0.80` / `medium >= 0.50` / `low < 0.50`）。`reason_codes` **按影响权重从高到低排序**，`reason_codes[0]` 即为置信度不足/升级的最主要原因，中性上下文标签排在末尾：
+
+| `kind` | 分值规则（确定性规则，非 ML 概率） | `reason_codes` 优先级顺序（高 → 低） |
+| --- | --- | --- |
+| `page` | 正常原生页 `0.95`；高图少字 `0.15`；乱码编码 `0.10`；全页无字栅格 `0.05` | `garbled_native_text_encoding` / `full_page_raster_no_text` / `high_image_low_body_text` → `high_image_coverage` |
+| `table` | 高置信纯文本表 `0.95`；其余从 `0.90` 起按问题累加扣分（下限 `0.05`） | `table_anomalous_single_value`（-0.35）→ `table_has_embedded_images`（-0.35）→ `table_has_math_fonts`（-0.25）→ `table_auto_rotated`（-0.20）→ `table_merged_or_sparse_cells`（-0.20）→ `table_fallback_detector:*`（-0.15）→ `table_has_non_rule_vectors`（-0.15）→ `table_low_text_fill_ratio`（-0.10）→ `table_large_pure_text_grid`（-0.10）→ `rendered_as_table_image` |
+| `visual_region` | 高复杂无字 `0.25`、高复杂含字 `0.35`；常规矢量区 `0.55` | `no_native_text` → `composite_table_visual_group` → `high_vector_complexity` → `embedded_source_images` → 区域类型标签 → `contains_native_text_labels` |
+| `source_image` | 小图标（≤ 120 px 且无字）`0.75`；普通原图 `0.45`；含文字/矢量/引线叠加复合图 `0.35` | `small_icon_image`（仅图标）或 `text_overlay` → `vector_overlay` → `external_connector_overlay` → 其余叠加原因 → `source_image_<mode>` → `contains_native_text_labels` |
+| `formula` | 纯原生 `latex` `0.85`；带 `latex` 锚点 PNG `0.55`；纯 PNG `0.30` | `formula_<output_mode>` → `latex_anchor_available` |
 
 ---
 

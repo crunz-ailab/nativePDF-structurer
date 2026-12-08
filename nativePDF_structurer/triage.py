@@ -476,49 +476,55 @@ def triage_table_record(
     else:
         escalation_target = "table"
         confidence = 0.90
-        reason_codes = []
+        weighted_reasons: list[tuple[float, str]] = []
         high_triggers = False
         medium_triggers = False
 
         if record.get("anomalous_single_value", False):
             confidence -= 0.35
-            reason_codes.append("table_anomalous_single_value")
+            weighted_reasons.append((0.35, "table_anomalous_single_value"))
             high_triggers = True
-        if rendered_as_image:
-            reason_codes.append("rendered_as_table_image")
         if image_blocks > 0:
             confidence -= 0.35
-            reason_codes.append("table_has_embedded_images")
+            weighted_reasons.append((0.35, "table_has_embedded_images"))
             high_triggers = True
         if math_lines > 0:
             confidence -= 0.25
-            reason_codes.append("table_has_math_fonts")
+            weighted_reasons.append((0.25, "table_has_math_fonts"))
             high_triggers = True
         if rotation != 0:
             confidence -= 0.20
-            reason_codes.append("table_auto_rotated")
+            weighted_reasons.append((0.20, "table_auto_rotated"))
             high_triggers = True
         if null_ratio >= TABLE_MERGED_NULL_CELL_RATIO:
             confidence -= 0.20
-            reason_codes.append("table_merged_or_sparse_cells")
+            weighted_reasons.append((0.20, "table_merged_or_sparse_cells"))
             high_triggers = True
         if detection_source != "pymupdf_native":
             confidence -= 0.15
-            reason_codes.append(f"table_fallback_detector:{detection_source}")
+            weighted_reasons.append(
+                (0.15, f"table_fallback_detector:{detection_source}")
+            )
             high_triggers = True
         if non_rule_drawings > 0:
             confidence -= 0.15
-            reason_codes.append("table_has_non_rule_vectors")
+            weighted_reasons.append((0.15, "table_has_non_rule_vectors"))
             medium_triggers = True
         if fill_ratio < TABLE_PURE_TEXT_MIN_FILL_RATIO:
             confidence -= 0.10
-            reason_codes.append("table_low_text_fill_ratio")
+            weighted_reasons.append((0.10, "table_low_text_fill_ratio"))
             medium_triggers = True
         if record.get("exceeds_6_cell_threshold") and not (
             high_triggers or medium_triggers
         ):
             confidence -= 0.10
-            reason_codes.append("table_large_pure_text_grid")
+            weighted_reasons.append((0.10, "table_large_pure_text_grid"))
+
+        # Order reason_codes from largest confidence penalty to trailing context.
+        weighted_reasons.sort(key=lambda item: -item[0])
+        reason_codes = [code for _, code in weighted_reasons]
+        if rendered_as_image:
+            reason_codes.append("rendered_as_table_image")
 
         confidence = round(max(0.05, min(0.95, confidence)), 3)
         if high_triggers or confidence < 0.50:
@@ -587,21 +593,23 @@ def triage_visual_region_record(
     is_composite = bool(record.get("output_group_active", False))
     is_rule_band = bool(record.get("preclassified_rule_band", False))
 
-    reason_codes = [
+    # Order reason_codes from strongest low-confidence driver to trailing context.
+    reason_codes: list[str] = []
+    if anchor["line_count"] == 0:
+        reason_codes.append("no_native_text")
+    if is_composite:
+        reason_codes.append("composite_table_visual_group")
+    if drawing_count >= 20:
+        reason_codes.append("high_vector_complexity")
+    if included_images > 0:
+        reason_codes.append("embedded_source_images")
+    reason_codes.append(
         "preclassified_visual_rule_band"
         if is_rule_band
         else "coarse_vector_visual_region"
-    ]
-    if is_composite:
-        reason_codes.append("composite_table_visual_group")
-    if included_images > 0:
-        reason_codes.append("embedded_source_images")
-    if drawing_count >= 20:
-        reason_codes.append("high_vector_complexity")
+    )
     if anchor["line_count"] > 0:
         reason_codes.append("contains_native_text_labels")
-    else:
-        reason_codes.append("no_native_text")
 
     high_priority = (
         drawing_count >= 20
@@ -676,9 +684,23 @@ def triage_source_image_record(
         )
     )
 
-    reason_codes = [f"source_image_{mode}", *record_reasons]
+    # Order reason_codes from strongest escalation driver to trailing context.
+    overlay_rank = {
+        "text_overlay": 0,
+        "vector_overlay": 1,
+        "external_connector_overlay": 2,
+    }
+    ordered_record_reasons = sorted(
+        dict.fromkeys(record_reasons),
+        key=lambda code: overlay_rank.get(code, 3),
+    )
+    reason_codes: list[str] = []
     if is_small_icon:
         reason_codes.append("small_icon_image")
+    reason_codes.extend(ordered_record_reasons)
+    mode_code = f"source_image_{mode}"
+    if mode_code not in reason_codes:
+        reason_codes.append(mode_code)
     if anchor["line_count"] > 0:
         reason_codes.append("contains_native_text_labels")
 

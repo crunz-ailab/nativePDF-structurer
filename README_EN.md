@@ -234,15 +234,49 @@ Every `asset_path` and `csv_path` is a POSIX path relative to the output directo
       "page_number": 3,
       "kind": "source_image",
       "escalation_target": "none",
+      "escalation_priority": "none",
+      "native_confidence": 0.45,
+      "confidence_tier": "low",
+      "reason_codes": [
+        "source_image_rendered_composite",
+        "superseded_by_scanned_page_escalation"
+      ],
       "superseded_by_page_escalation": true,
       "superseded_by_item_id": "page#3",
       "asset_path": "source_images/page_003_composite_01.png"
+    },
+    {
+      "item_id": "page#8:table#1",
+      "page_number": 8,
+      "kind": "table",
+      "escalation_target": "table",
+      "escalation_priority": "high",
+      "native_confidence": 0.35,
+      "confidence_tier": "low",
+      "reason_codes": [
+        "table_has_embedded_images",
+        "table_auto_rotated",
+        "rendered_as_table_image"
+      ],
+      "asset_path": "table_images_auto_rotated/page_008_table_01_rotated_-90.png",
+      "csv_path": "tables/page_008_table_01_rotated_-90.csv"
     }
   ]
 }
 ```
 
 When a page is escalated as `scanned_page`, all child region items on that page are automatically marked `superseded_by_page_escalation: true` so a downstream router never sends the same page to a VLM twice. Every page record also carries `printed_page_number` (`null` when undetected) across all `--page-number-output` modes (`json`, `field`, `inline`), allowing downstream consumers to map physical PDF page indices to printed document page numbers.
+
+### Confidence & `reason_codes` Ordering
+Every page and `items[]` entry exposes a **single `native_confidence`** score (`0.05–0.95`, representing **how reliably native extraction alone captures the region without calling VLM/OCR**) alongside `confidence_tier` (`high >= 0.80`, `medium >= 0.50`, `low < 0.50`). `reason_codes` is **sorted from highest-impact driver to trailing context**, so `reason_codes[0]` is always the primary reason for lower confidence or escalation:
+
+| `kind` | Deterministic scoring rule (not an ML probability) | `reason_codes` priority order (high → low) |
+| --- | --- | --- |
+| `page` | Clean native `0.95`; high-image low-text `0.15`; garbled encoding `0.10`; full-page raster without text `0.05` | `garbled_native_text_encoding` / `full_page_raster_no_text` / `high_image_low_body_text` → `high_image_coverage` |
+| `table` | Clean pure-text Markdown table `0.95`; others start at `0.90` with additive deductions (clamped to `0.05`) | `table_anomalous_single_value` (-0.35) → `table_has_embedded_images` (-0.35) → `table_has_math_fonts` (-0.25) → `table_auto_rotated` (-0.20) → `table_merged_or_sparse_cells` (-0.20) → `table_fallback_detector:*` (-0.15) → `table_has_non_rule_vectors` (-0.15) → `table_low_text_fill_ratio` (-0.10) → `table_large_pure_text_grid` (-0.10) → `rendered_as_table_image` |
+| `visual_region` | Complex without text `0.25`, complex with text `0.35`; simple vector region `0.55` | `no_native_text` → `composite_table_visual_group` → `high_vector_complexity` → `embedded_source_images` → region kind tag → `contains_native_text_labels` |
+| `source_image` | Small icon (≤ 120 px, no text) `0.75`; standalone raster `0.45`; composite with text/vector/connector overlay `0.35` | `small_icon_image` (icons only) or `text_overlay` → `vector_overlay` → `external_connector_overlay` → other overlay reasons → `source_image_<mode>` → `contains_native_text_labels` |
+| `formula` | Native `latex` only `0.85`; PNG with `latex` anchor `0.55`; PNG only `0.30` | `formula_<output_mode>` → `latex_anchor_available` |
 
 ---
 
