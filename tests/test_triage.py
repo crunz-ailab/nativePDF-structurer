@@ -449,6 +449,16 @@ class TriageManifestTests(unittest.TestCase):
                 complex_table["asset_path"],
                 "table_images_auto_rotated/page_001_table_01.png",
             )
+            self.assertEqual(
+                complex_table["reason_codes"],
+                [
+                    "table_has_embedded_images",
+                    "table_auto_rotated",
+                    "table_fallback_detector:geometry_fallback",
+                    "table_has_non_rule_vectors",
+                    "rendered_as_table_image",
+                ],
+            )
 
     def test_build_triage_manifest_deduplicates_suppressed_and_supersedes_scanned_children(
         self,
@@ -603,7 +613,30 @@ class TriageManifestTests(unittest.TestCase):
                 output_dir=out,
             )
             self.assertEqual(icon["escalation_priority"], "low")
-            self.assertIn("small_icon_image", icon["reason_codes"])
+            self.assertEqual(icon["reason_codes"][0], "small_icon_image")
+
+            composite_img = triage_source_image_record(
+                {
+                    "page_number": 2,
+                    "claim_id": "page#2:source_image#2",
+                    "mode": "rendered_composite",
+                    "reason": ["vector_overlay", "text_overlay"],
+                    "output_path": str(out / "source_images" / "comp.png"),
+                    "output_width": 400,
+                    "output_height": 300,
+                    "native_text_lines": [{"text": "Label 1"}],
+                },
+                output_dir=out,
+            )
+            self.assertEqual(
+                composite_img["reason_codes"],
+                [
+                    "text_overlay",
+                    "vector_overlay",
+                    "source_image_rendered_composite",
+                    "contains_native_text_labels",
+                ],
+            )
 
             latex_formula = triage_formula_record(
                 {
@@ -631,6 +664,39 @@ class TriageManifestTests(unittest.TestCase):
                 output_dir=out,
             )
             self.assertEqual(visual_region["escalation_priority"], "medium")
+            self.assertEqual(
+                visual_region["reason_codes"],
+                [
+                    "coarse_vector_visual_region",
+                    "contains_native_text_labels",
+                ],
+            )
+
+            dense_visual = triage_visual_region_record(
+                {
+                    "page_number": 2,
+                    "region_number": 2,
+                    "claim_id": "page#2:visual_region#2",
+                    "output_path": str(
+                        out / "visual_regions" / "page_002_region_02.png"
+                    ),
+                    "drawing_count": 45,
+                    "included_image_count": 1,
+                    "output_group_active": True,
+                    "native_text_lines": [],
+                },
+                output_dir=out,
+            )
+            self.assertEqual(
+                dense_visual["reason_codes"],
+                [
+                    "no_native_text",
+                    "composite_table_visual_group",
+                    "high_vector_complexity",
+                    "embedded_source_images",
+                    "coarse_vector_visual_region",
+                ],
+            )
 
 
 if __name__ == "__main__":
